@@ -124,9 +124,9 @@ class Settings(BaseSettings):
         description="Identifier embedded in signed VERDICT payloads.",
     )
     judge_timeout_seconds: float = Field(
-        default=60.0,
+        default=120.0,
         ge=5.0,
-        description="HTTP timeout for judge LLM requests.",
+        description="HTTP timeout in seconds for judge LLM requests (SAL_JUDGE_TIMEOUT_SECONDS).",
     )
 
     # Backlink Verifier

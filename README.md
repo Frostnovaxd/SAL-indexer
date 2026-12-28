@@ -60,6 +60,7 @@ Configure the judge via environment variables:
 | `SAL_JUDGE_MODEL` | Model identifier (e.g., `gpt-4o-mini`, `gemini-3.5-flash-lite`, `gemini-helium`) | `gpt-4o-mini` |
 | `SAL_JUDGE_REASONING_EFFORT` | Optional reasoning effort (`minimal`, `low`, `medium`, `high`) | *(unset)* |
 | `SAL_JUDGE_MIN_SIMILARITY` | Minimum top BGE-M3 cosine similarity required before calling the LLM | `0.55` |
+| `SAL_JUDGE_TIMEOUT_SECONDS` | Per-request HTTP timeout in seconds for the judge LLM endpoint | `120` |
 | `SAL_JUDGE_PRIVATE_KEY_B64` | Base64-encoded 32-byte Ed25519 private key seed (`live` mode only) | *(empty)* |
 
 - **Google Gemini (OpenAI-Compatible Endpoint):** Point `SAL_JUDGE_API_URL` at `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` (or the base URL `https://generativelanguage.googleapis.com/v1beta/openai` — `/chat/completions` is normalized automatically) and set `SAL_JUDGE_MODEL` to `gemini-3.5-flash-lite` or `gemini-helium`, with your Gemini API key in `SAL_JUDGE_API_KEY`.

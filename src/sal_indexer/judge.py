@@ -289,10 +289,44 @@ class AIJudge:
         headers: dict[str, str],
         request_body: dict[str, Any],
     ) -> dict[str, Any]:
-        """POST to the OpenAI-compatible endpoint with retry/backoff on 429 and 5xx."""
+        """POST to the OpenAI-compatible endpoint with retry/backoff on timeouts, 429, and 5xx."""
+        req_timeout = httpx.Timeout(
+            connect=min(15.0, self.timeout),
+            read=self.timeout,
+            write=min(30.0, self.timeout),
+            pool=min(15.0, self.timeout),
+        )
         async with self._client_context() as client:
             for attempt in range(self.max_retries + 1):
-                resp = await client.post(self.api_url, headers=headers, json=request_body)
+                try:
+                    resp = await client.post(
+                        self.api_url,
+                        headers=headers,
+                        json=request_body,
+                        timeout=req_timeout,
+                    )
+                except httpx.TimeoutException as exc:
+                    if attempt < self.max_retries:
+                        delay = self.retry_base_delay * (2**attempt)
+                        logger.warning(
+                            "Judge LLM timed out after %.1fs for leaf %d (attempt %d/%d); retrying in %.2fs.",
+                            self.timeout,
+                            candidate_leaf_index,
+                            attempt + 1,
+                            self.max_retries + 1,
+                            delay,
+                        )
+                        if delay > 0:
+                            await asyncio.sleep(delay)
+                        continue
+                    logger.error(
+                        "Judge LLM timed out after %.1fs for leaf %d (retries exhausted): %s",
+                        self.timeout,
+                        candidate_leaf_index,
+                        exc,
+                    )
+                    raise
+
                 if 200 <= resp.status_code < 300:
                     return resp.json()
 
@@ -353,7 +387,11 @@ class AIJudge:
         signed_event = sign_verdict_payload(event, self.private_key_b64)
 
         async with self._client_context() as client:
-            resp = await client.post(f"{self.log_url}/v1/entries", json=signed_event)
+            resp = await client.post(
+                f"{self.log_url}/v1/entries",
+                json=signed_event,
+                timeout=httpx.Timeout(self.timeout),
+            )
             resp.raise_for_status()
             return resp.json() if resp.content else {"status": "submitted"}
 
