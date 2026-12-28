@@ -1,7 +1,14 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   db:
     image: pgvector/pgvector:pg17
     restart: unless-stopped
+    logging: *default-logging
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-sal}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sal}
@@ -20,6 +27,8 @@ services:
       dockerfile: Dockerfile
     image: sal-indexer:latest
     restart: unless-stopped
+    logging: *default-logging
+    mem_limit: ${SAL_INDEXER_MEM_LIMIT:-4g}
     depends_on:
       db:
         condition: service_healthy
@@ -31,6 +40,7 @@ services:
       SAL_EMBEDDING_MOCK: ${SAL_EMBEDDING_MOCK:-false}
       SAL_API_HOST: 0.0.0.0
       SAL_API_PORT: 8000
+      SAL_API_MAX_BODY_SIZE: ${SAL_API_MAX_BODY_SIZE:-65536}
       SAL_LOG_LEVEL: ${SAL_LOG_LEVEL:-INFO}
     volumes:
       - sal_hf_cache:/root/.cache/huggingface
@@ -41,6 +51,8 @@ services:
   worker:
     image: sal-indexer:latest
     restart: unless-stopped
+    logging: *default-logging
+    mem_limit: ${SAL_WORKER_MEM_LIMIT:-4g}
     depends_on:
       db:
         condition: service_healthy
@@ -65,7 +77,14 @@ services:
       SAL_JUDGE_ID: ${SAL_JUDGE_ID:-sal-judge-default}
       SAL_BACKLINK_ENABLED: ${SAL_BACKLINK_ENABLED:-true}
       SAL_BACKLINK_TIMEOUT_SECONDS: ${SAL_BACKLINK_TIMEOUT_SECONDS:-10}
+      SAL_BACKLINK_MAX_RESPONSE_BYTES: ${SAL_BACKLINK_MAX_RESPONSE_BYTES:-524288}
       SAL_PUBLIC_ENTRY_BASE_URL: ${SAL_PUBLIC_ENTRY_BASE_URL:-https://sal.arflabs.dev/entry}
+      SAL_WORKER_MAX_BACKOFF_SECONDS: ${SAL_WORKER_MAX_BACKOFF_SECONDS:-300}
+      SAL_WORKER_ALERT_FAILURE_THRESHOLD: ${SAL_WORKER_ALERT_FAILURE_THRESHOLD:-3}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      SAL_ALERT_FROM: ${SAL_ALERT_FROM:-}
+      SAL_ALERT_TO: ${SAL_ALERT_TO:-}
+      SAL_ALERT_COOLDOWN_SECONDS: ${SAL_ALERT_COOLDOWN_SECONDS:-1800}
       SAL_LOG_LEVEL: ${SAL_LOG_LEVEL:-INFO}
     volumes:
       - sal_hf_cache:/root/.cache/huggingface

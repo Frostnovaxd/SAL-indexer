@@ -7,6 +7,7 @@ import logging
 import signal
 from typing import Any
 
+from sal_indexer.alerts import ResendAlerter
 from sal_indexer.backlink import BacklinkVerifier
 from sal_indexer.config import Settings, get_settings
 from sal_indexer.db import Database
@@ -29,6 +30,7 @@ class IndexerWorker:
         embedder: BGEM3Embedder,
         judge: AIJudge,
         backlink_verifier: BacklinkVerifier,
+        alerter: ResendAlerter | None = None,
     ) -> None:
         self.settings = settings
         self.db = db
@@ -36,6 +38,7 @@ class IndexerWorker:
         self.embedder = embedder
         self.judge = judge
         self.backlink_verifier = backlink_verifier
+        self.alerter = alerter or ResendAlerter()
         self.graph = LineageGraph(db)
 
     async def process_entry(self, entry: LogEntry) -> None:
@@ -178,21 +181,51 @@ class IndexerWorker:
         return processed
 
     async def run_forever(self, stop_event: asyncio.Event | None = None) -> None:
-        """Continuously poll SAL-log until stop_event is set."""
+        """Continuously poll SAL-log with exponential backoff on transient errors."""
         event = stop_event or asyncio.Event()
         logger.info(
-            "Starting SAL-indexer worker (log_url=%s, judge_mode=%s, interval=%.1fs).",
+            "Starting SAL-indexer worker (log_url=%s, judge_mode=%s, interval=%.1fs, alerts=%s).",
             self.settings.log_url,
             self.settings.judge_mode,
             self.settings.poll_interval_seconds,
+            "enabled" if self.alerter.enabled else "disabled",
         )
+        consecutive_failures = 0
+        base_interval = self.settings.poll_interval_seconds
+        max_backoff = self.settings.worker_max_backoff_seconds
+
         while not event.is_set():
+            delay = base_interval
             try:
                 await self.sync_once()
-            except Exception:
-                logger.exception("Error during sync_once pass; will retry.")
+                if consecutive_failures > 0:
+                    logger.info(
+                        "Worker sync recovered after %d consecutive failure(s).",
+                        consecutive_failures,
+                    )
+                consecutive_failures = 0
+            except Exception as exc:
+                consecutive_failures += 1
+                error_class = type(exc).__name__
+                delay = min(base_interval * (2 ** min(consecutive_failures - 1, 6)), max_backoff)
+                logger.exception(
+                    "Error during sync_once pass (%d consecutive failure(s)); backing off %.1fs.",
+                    consecutive_failures,
+                    delay,
+                )
+                if consecutive_failures >= self.settings.worker_alert_failure_threshold:
+                    await self.alerter.notify(
+                        error_class=f"worker_sync:{error_class}",
+                        subject=f"[SAL-indexer] Worker sync failing ({error_class})",
+                        body=(
+                            f"SAL-indexer worker failed {consecutive_failures} consecutive time(s).\n"
+                            f"Log URL: {self.settings.log_url}\n"
+                            f"Error ({error_class}): {exc}\n"
+                            f"Next retry in {delay:.1f}s."
+                        ),
+                    )
             try:
-                await asyncio.wait_for(event.wait(), timeout=self.settings.poll_interval_seconds)
+                await asyncio.wait_for(event.wait(), timeout=delay)
             except asyncio.TimeoutError:
                 continue
 
@@ -213,6 +246,7 @@ def build_worker(settings: Settings | None = None) -> tuple[Database, IndexerWor
         model=cfg.judge_model,
         rubric_path=cfg.judge_rubric_path,
         rubric_version=cfg.judge_rubric_version,
+        embedding_model=cfg.embedding_model,
         mode=cfg.judge_mode,
         judge_id=cfg.judge_id,
         private_key_b64=cfg.judge_private_key_b64,
@@ -222,6 +256,13 @@ def build_worker(settings: Settings | None = None) -> tuple[Database, IndexerWor
     backlink_verifier = BacklinkVerifier(
         public_entry_base_url=cfg.public_entry_base_url,
         timeout=cfg.backlink_timeout_seconds,
+        max_response_bytes=cfg.backlink_max_response_bytes,
+    )
+    alerter = ResendAlerter(
+        api_key=cfg.resend_api_key,
+        alert_from=cfg.alert_from,
+        alert_to=cfg.alert_to,
+        cooldown_seconds=cfg.alert_cooldown_seconds,
     )
     worker = IndexerWorker(
         settings=cfg,
@@ -230,6 +271,7 @@ def build_worker(settings: Settings | None = None) -> tuple[Database, IndexerWor
         embedder=embedder,
         judge=judge,
         backlink_verifier=backlink_verifier,
+        alerter=alerter,
     )
     return db, worker
 

@@ -33,6 +33,8 @@ class JudgeVerdict:
     rubric_version: str
     judge_id: str
     model: str
+    embedding_model: str = "BAAI/bge-m3"
+    matched_candidates: tuple[dict[str, Any], ...] = ()
 
 
 def _strip_json_fences(content: str) -> str:
@@ -62,10 +64,10 @@ def sign_verdict_payload(payload: dict[str, Any], private_key_b64: str) -> dict[
     signature = private_key.sign(canonical_body)
 
     signed = dict(payload)
-    signed["signature"] = {
-        "algorithm": "ed25519",
-        "public_key_b64": base64.b64encode(public_key_bytes).decode("ascii"),
-        "signature_b64": base64.b64encode(signature).decode("ascii"),
+    signed["signer"] = {
+        "key_algorithm": "ed25519",
+        "public_key": "ed25519:" + base64.b64encode(public_key_bytes).decode("ascii"),
+        "signature": base64.b64encode(signature).decode("ascii"),
     }
     return signed
 
@@ -80,6 +82,7 @@ class AIJudge:
         model: str,
         rubric_path: Path,
         rubric_version: str = "rubric-v0.1",
+        embedding_model: str = "BAAI/bge-m3",
         mode: Literal["dry-run", "live"] = "dry-run",
         judge_id: str = "sal-judge-default",
         private_key_b64: str = "",
@@ -92,6 +95,7 @@ class AIJudge:
         self.model = model
         self.rubric_path = rubric_path
         self.rubric_version = rubric_version
+        self.embedding_model = embedding_model
         self.mode = mode
         self.judge_id = judge_id
         self.private_key_b64 = private_key_b64
@@ -139,11 +143,13 @@ class AIJudge:
         raw_content: str,
         candidate_leaf_index: int,
         allowed_parent_ids: set[int],
+        matched_candidates: tuple[dict[str, Any], ...] = (),
     ) -> JudgeVerdict:
         cleaned = _strip_json_fences(raw_content)
         data = json.loads(cleaned)
 
-        relationship = str(data.get("relationship", "ROOT")).upper()
+        raw_rel = data.get("classification") or data.get("relationship") or "ROOT"
+        relationship = str(raw_rel).upper()
         if relationship not in VALID_RELATIONSHIPS:
             raise ValueError(f"Invalid relationship from judge: {relationship!r}")
 
@@ -174,6 +180,8 @@ class AIJudge:
             rubric_version=self.rubric_version,
             judge_id=self.judge_id,
             model=self.model,
+            embedding_model=self.embedding_model,
+            matched_candidates=matched_candidates,
         )
 
     async def evaluate(
@@ -194,6 +202,8 @@ class AIJudge:
                 rubric_version=self.rubric_version,
                 judge_id=self.judge_id,
                 model=self.model,
+                embedding_model=self.embedding_model,
+                matched_candidates=(),
             )
 
         rubric_text = self.load_rubric()
@@ -219,21 +229,34 @@ class AIJudge:
 
         content = payload["choices"][0]["message"]["content"]
         allowed_ids = {int(p["leaf_index"]) for p in valid_prior}
-        return self.parse_verdict_json(content, candidate_leaf_index, allowed_ids)
+        matched = tuple(
+            {
+                "leaf_index": int(p["leaf_index"]),
+                "similarity_score": max(0.0, min(1.0, round(float(p.get("similarity", 0.0)), 6))),
+            }
+            for p in valid_prior
+        )
+        return self.parse_verdict_json(
+            content,
+            candidate_leaf_index,
+            allowed_ids,
+            matched_candidates=matched,
+        )
 
     def build_verdict_event(self, verdict: JudgeVerdict) -> dict[str, Any]:
-        """Convert a JudgeVerdict into a SAL VERDICT event body."""
+        """Convert a JudgeVerdict into a SAL events-v0.1.schema.json compliant VERDICT event."""
         return {
+            "spec_version": "0.1",
             "event_type": "VERDICT",
-            "target_leaf_index": verdict.target_leaf_index,
+            "submission_leaf_index": verdict.target_leaf_index,
+            "classification": verdict.relationship,
             "parent_leaf_index": verdict.parent_leaf_index,
-            "relationship": verdict.relationship,
             "confidence": verdict.confidence,
-            "rationale": verdict.rationale,
             "rubric_version": verdict.rubric_version,
-            "judge_id": verdict.judge_id,
-            "model": verdict.model,
-            "judged_at": datetime.now(timezone.utc).isoformat(),
+            "embedding_model": verdict.embedding_model,
+            "judge_model": verdict.model,
+            "matched_candidates": list(verdict.matched_candidates),
+            "rationale": verdict.rationale,
         }
 
     async def submit_live_verdict(self, verdict: JudgeVerdict) -> dict[str, Any]:

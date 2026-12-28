@@ -69,10 +69,25 @@ Configure the judge via environment variables:
 
 `docker-compose.yml` is designed to run behind any reverse proxy or container orchestrator (Traefik, Caddy, Nginx, Docker Swarm, PaaS platforms, etc.):
 - Uses `expose: ["8000"]` on `indexer` with no hardcoded host `ports:`.
+- Sets `restart: unless-stopped` and capped JSON log rotation (`max-size: 10m`, `max-file: 3`) on all services.
+- Enforces configurable memory limits (`SAL_INDEXER_MEM_LIMIT=4g`, `SAL_WORKER_MEM_LIMIT=4g` by default, sized for `BAAI/bge-m3` on CPU).
+- Enforces API request guardrails (`max_body_size=65536` bytes returning HTTP `413`, `q` max length `1000`, `limit` capped at `50`) and streaming response caps (`SAL_BACKLINK_MAX_RESPONSE_BYTES=524288`) on outbound backlink checks.
 - Persists PostgreSQL data in the `sal_indexer_pgdata` volume.
 - Mounts `sal_hf_cache:/root/.cache/huggingface` on both `indexer` and `worker` so `BAAI/bge-m3` weights are cached across redeploys.
 - Automatically constructs `SAL_DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` unless `SAL_DATABASE_URL` is explicitly set.
 - Deploy with `docker compose -f docker-compose.yml up -d` (excluding `docker-compose.override.yml`) and route external traffic to the `indexer` service on port `8000`.
+
+### Optional Resend Alerts
+
+To receive throttled email alerts (at most once per error class every 30 minutes) if the background worker repeatedly fails or stalls, set all three environment variables:
+
+```bash
+RESEND_API_KEY=re_...
+SAL_ALERT_FROM=alerts@yourdomain.com
+SAL_ALERT_TO=ops@yourdomain.com
+```
+
+Alerts are disabled automatically if any of these three variables is unset.
 
 ---
 

@@ -267,12 +267,19 @@ async def test_judge_evaluate_and_ed25519_signing(tmp_path: Path) -> None:
     assert verdict.parent_leaf_index == 0
     assert verdict.confidence == 0.91
 
-    # Verify Ed25519 signing
+    # Verify Ed25519 signing (SAL events-v0.1.schema.json format)
     key = Ed25519PrivateKey.generate()
     seed = key.private_bytes_raw()
-    signed = sign_verdict_payload(judge.build_verdict_event(verdict), base64.b64encode(seed).decode("ascii"))
-    assert signed["signature"]["algorithm"] == "ed25519"
-    assert len(base64.b64decode(signed["signature"]["signature_b64"])) == 64
+    event = judge.build_verdict_event(verdict)
+    assert event["spec_version"] == "0.1"
+    assert event["submission_leaf_index"] == 1
+    assert event["classification"] == "EVOLUTION"
+    assert event["matched_candidates"] == [{"leaf_index": 0, "similarity_score": 0.87}]
+
+    signed = sign_verdict_payload(event, base64.b64encode(seed).decode("ascii"))
+    assert signed["signer"]["key_algorithm"] == "ed25519"
+    assert signed["signer"]["public_key"].startswith("ed25519:")
+    assert len(base64.b64decode(signed["signer"]["signature"])) == 64
 
 
 @pytest.mark.asyncio

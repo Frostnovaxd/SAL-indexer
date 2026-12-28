@@ -212,7 +212,9 @@ class LineageGraph:
 
         Returns True if an edge was recorded, False if required fields were missing.
         """
-        target = verdict_payload.get("target_leaf_index")
+        target = verdict_payload.get("submission_leaf_index")
+        if target is None:
+            target = verdict_payload.get("target_leaf_index")
         if target is None:
             target = verdict_payload.get("subject_leaf_index")
         if target is None:
@@ -220,7 +222,8 @@ class LineageGraph:
         if target is None:
             return False
 
-        relationship = str(verdict_payload.get("relationship", "ROOT")).upper()
+        raw_rel = verdict_payload.get("classification") or verdict_payload.get("relationship") or "ROOT"
+        relationship = str(raw_rel).upper()
         if relationship not in {"ROOT", "EVOLUTION", "PORT_OR_REBUILD"}:
             return False
 
@@ -258,17 +261,19 @@ class LineageGraph:
         if outcome != "UPHELD":
             return None
 
-        disputed_leaf = (
-            resolution_payload.get("disputed_leaf_index")
-            if resolution_payload.get("disputed_leaf_index") is not None
-            else resolution_payload.get("target_leaf_index")
-        )
+        disputed_leaf = resolution_payload.get("target_submission_leaf_index")
+        if disputed_leaf is None:
+            disputed_leaf = resolution_payload.get("disputed_leaf_index")
+        if disputed_leaf is None:
+            disputed_leaf = resolution_payload.get("target_leaf_index")
         if disputed_leaf is None:
             disputed_leaf = resolution_payload.get("child_leaf_index")
         if disputed_leaf is None:
             return None
 
-        winning_parent = resolution_payload.get("winning_prior_art_leaf_index")
+        winning_parent = resolution_payload.get("reparent_to_leaf_index")
+        if winning_parent is None:
+            winning_parent = resolution_payload.get("winning_prior_art_leaf_index")
         if winning_parent is None:
             winning_parent = resolution_payload.get("winning_parent_leaf_index")
         if winning_parent is None:
@@ -281,7 +286,10 @@ class LineageGraph:
         if winning_parent is not None:
             winning_parent = int(winning_parent)
 
-        relationship = resolution_payload.get("relationship")
+        relationship = (
+            resolution_payload.get("updated_classification")
+            or resolution_payload.get("relationship")
+        )
         if relationship is not None:
             relationship = str(relationship).upper()
         elif winning_parent is not None:
@@ -289,7 +297,11 @@ class LineageGraph:
         else:
             relationship = "ROOT"
 
-        rationale = resolution_payload.get("rationale") or resolution_payload.get("summary")
+        rationale = (
+            resolution_payload.get("adjudication_notes")
+            or resolution_payload.get("rationale")
+            or resolution_payload.get("summary")
+        )
 
         updated = self.store.reparent_lineage_edge(
             child_leaf_index=int(disputed_leaf),

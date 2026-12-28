@@ -25,7 +25,7 @@ class BacklinkResult:
 
 
 def extract_project_urls(manifest: dict[str, Any]) -> list[str]:
-    """Collect deduplicated http(s) URLs from project.canonical_urls and project.url."""
+    """Collect deduplicated http(s) URLs from project.canonical_urls, homepage_url, repository_url, and url."""
     project = manifest.get("project")
     if not isinstance(project, dict):
         return []
@@ -37,9 +37,10 @@ def extract_project_urls(manifest: dict[str, Any]) -> list[str]:
     elif isinstance(canonical, str) and canonical.strip():
         candidates.append(canonical.strip())
 
-    primary = project.get("url")
-    if isinstance(primary, str) and primary.strip():
-        candidates.append(primary.strip())
+    for key in ("homepage_url", "repository_url", "url"):
+        val = project.get(key)
+        if isinstance(val, str) and val.strip():
+            candidates.append(val.strip())
 
     seen: set[str] = set()
     valid: list[str] = []
@@ -60,6 +61,37 @@ def _expected_markers(leaf_index: int, public_entry_base_url: str) -> list[str]:
     ]
 
 
+DEFAULT_MAX_RESPONSE_BYTES = 512 * 1024  # 512 KiB
+
+
+async def _fetch_capped_text(
+    client: httpx.AsyncClient,
+    url: str,
+    timeout: float,
+    max_bytes: int,
+) -> tuple[int, str]:
+    """Stream an HTTP GET response and stop after reading at most `max_bytes`."""
+    req_timeout = httpx.Timeout(timeout)
+    async with client.stream("GET", url, follow_redirects=True, timeout=req_timeout) as resp:
+        if resp.status_code >= 400:
+            return resp.status_code, ""
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in resp.aiter_bytes():
+            if not chunk:
+                continue
+            remaining = max_bytes - total
+            if remaining <= 0:
+                break
+            if len(chunk) > remaining:
+                chunks.append(chunk[:remaining])
+                total += remaining
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return resp.status_code, b"".join(chunks).decode("utf-8", errors="ignore")
+
+
 class BacklinkVerifier:
     """Checks canonical URLs for a backlink to the SAL entry or /.well-known/sal.txt."""
 
@@ -67,20 +99,27 @@ class BacklinkVerifier:
         self,
         public_entry_base_url: str = "https://sal.arflabs.dev/entry",
         timeout: float = 10.0,
+        max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.public_entry_base_url = public_entry_base_url.rstrip("/")
         self.timeout = timeout
+        self.max_response_bytes = max_response_bytes
         self._external_client = client
 
     async def verify_url(self, leaf_index: int, url: str) -> BacklinkResult:
         markers = _expected_markers(leaf_index, self.public_entry_base_url)
 
         async with self._client_context() as client:
-            # 1. Check direct backlink on the canonical URL page
+            # 1. Check direct backlink on the canonical URL page (streamed with size cap)
             try:
-                resp = await client.get(url, follow_redirects=True)
-                if resp.status_code < 400 and any(marker in resp.text for marker in markers):
+                status, body = await _fetch_capped_text(
+                    client,
+                    url,
+                    timeout=self.timeout,
+                    max_bytes=self.max_response_bytes,
+                )
+                if status < 400 and any(marker in body for marker in markers):
                     return BacklinkResult(
                         leaf_index=leaf_index,
                         url=url,
@@ -90,12 +129,17 @@ class BacklinkVerifier:
             except httpx.HTTPError as exc:
                 logger.debug("Backlink fetch failed for %s: %s", url, exc)
 
-            # 2. Fallback to /.well-known/sal.txt on the same origin
+            # 2. Fallback to /.well-known/sal.txt on the same origin (streamed with size cap)
             parsed = urlparse(url)
             well_known_url = f"{parsed.scheme}://{parsed.netloc}/.well-known/sal.txt"
             try:
-                wk_resp = await client.get(well_known_url, follow_redirects=True)
-                if wk_resp.status_code < 400 and any(marker in wk_resp.text for marker in markers):
+                wk_status, wk_body = await _fetch_capped_text(
+                    client,
+                    well_known_url,
+                    timeout=self.timeout,
+                    max_bytes=self.max_response_bytes,
+                )
+                if wk_status < 400 and any(marker in wk_body for marker in markers):
                     return BacklinkResult(
                         leaf_index=leaf_index,
                         url=url,

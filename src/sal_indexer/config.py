@@ -123,14 +123,54 @@ class Settings(BaseSettings):
         ge=1.0,
         description="HTTP timeout for fetching canonical URLs and well-known files.",
     )
+    backlink_max_response_bytes: int = Field(
+        default=524_288,
+        ge=1024,
+        description="Maximum response bytes streamed per backlink/well-known HTTP fetch (default 512 KiB).",
+    )
     public_entry_base_url: str = Field(
         default="https://sal.arflabs.dev/entry",
         description="Public base URL prefix expected in backlinks and /.well-known/sal.txt.",
     )
 
+    # Worker Resilience & Optional Resend Alerts
+    worker_max_backoff_seconds: float = Field(
+        default=300.0,
+        ge=5.0,
+        description="Maximum exponential backoff delay in seconds after repeated worker errors.",
+    )
+    worker_alert_failure_threshold: int = Field(
+        default=3,
+        ge=1,
+        description="Consecutive sync failures before triggering an optional Resend alert.",
+    )
+    resend_api_key: str = Field(
+        default="",
+        validation_alias="RESEND_API_KEY",
+        description="Optional Resend API key (alerts disabled when unset).",
+    )
+    alert_from: str = Field(
+        default="",
+        description="Sender email address for Resend alerts (SAL_ALERT_FROM).",
+    )
+    alert_to: str = Field(
+        default="",
+        description="Recipient email address(es), comma-separated, for Resend alerts (SAL_ALERT_TO).",
+    )
+    alert_cooldown_seconds: int = Field(
+        default=1800,
+        ge=60,
+        description="Minimum seconds between alerts for the same error class (default 30 min).",
+    )
+
     # API Server
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000, ge=1, le=65535)
+    api_max_body_size: int = Field(
+        default=65_536,
+        ge=1024,
+        description="Maximum allowed HTTP request body size in bytes (HTTP 413 if exceeded).",
+    )
     log_level: str = Field(default="INFO")
 
     @field_validator("log_url", "public_entry_base_url", mode="before")

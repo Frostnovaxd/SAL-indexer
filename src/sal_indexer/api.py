@@ -68,6 +68,7 @@ def create_app(
             "Root -> Branch -> Leaf lineage graph queries for SAL (Software Authenticity Ledger)."
         ),
         lifespan=lifespan,
+        max_body_size=cfg.api_max_body_size,
     )
 
     @app.get("/healthz")
@@ -95,9 +96,9 @@ def create_app(
 
     @app.get("/v1/search")
     def search_entries(
-        q: str = Query(..., min_length=1, description="Natural-language search query"),
+        q: str = Query(..., min_length=1, max_length=1000, description="Natural-language search query"),
         domain: str | None = Query(default=None, description="Optional domain_profile filter"),
-        limit: int = Query(default=10, ge=1, le=100, description="Maximum results to return"),
+        limit: int = Query(default=10, ge=1, le=50, description="Maximum results to return"),
     ) -> dict[str, Any]:
         query_vec = emb.embed_text(q)
         rows = database.search_semantic(query_embedding=query_vec, domain=domain, limit=limit)

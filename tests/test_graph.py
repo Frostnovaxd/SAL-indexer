@@ -105,15 +105,17 @@ def test_upheld_dispute_reparenting_without_mutating_entries() -> None:
     assert rejected is None
     assert store.edges[5].parent_leaf_index == 3
 
-    # An UPHELD dispute resolution cleanly re-parents 5 under winning prior-art 0
+    # An UPHELD dispute resolution (events-v0.1.schema.json format) cleanly re-parents 5 under 0
     upheld = graph.apply_dispute_resolution(
         {
+            "spec_version": "0.1",
             "event_type": "DISPUTE_RESOLUTION",
+            "dispute_leaf_index": 7,
+            "target_submission_leaf_index": 5,
             "outcome": "UPHELD",
-            "disputed_leaf_index": 5,
-            "winning_prior_art_leaf_index": 0,
-            "relationship": "PORT_OR_REBUILD",
-            "rationale": "Verified earlier commit history on PriorArt-A",
+            "reparent_to_leaf_index": 0,
+            "updated_classification": "PORT_OR_REBUILD",
+            "adjudication_notes": "Verified earlier commit history on PriorArt-A",
         },
         resolution_leaf_index=8,
     )

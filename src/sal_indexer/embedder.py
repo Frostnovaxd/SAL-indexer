@@ -31,20 +31,40 @@ def extract_indexable_text(manifest: dict[str, Any]) -> tuple[str, str | None]:
     domain_profile: str | None = None
     if isinstance(domain_profile_raw, str) and domain_profile_raw.strip():
         domain_profile = domain_profile_raw.strip()
-        parts.append(f"Domain: {domain_profile}")
+        parts.append(f"Domain Profile: {domain_profile}")
     elif isinstance(domain_profile_raw, dict):
-        # Support structured domain_profile objects gracefully
-        primary = domain_profile_raw.get("primary") or domain_profile_raw.get("category")
+        primary = (
+            domain_profile_raw.get("profile_type")
+            or domain_profile_raw.get("primary")
+            or domain_profile_raw.get("category")
+        )
         if isinstance(primary, str) and primary.strip():
             domain_profile = primary.strip()
-        flat_vals = [f"{k}: {v}" for k, v in domain_profile_raw.items() if v]
+        flat_vals: list[str] = []
+        for k, v in domain_profile_raw.items():
+            if not v:
+                continue
+            if isinstance(v, list):
+                joined = ", ".join(str(item).strip() for item in v if str(item).strip())
+                if joined:
+                    flat_vals.append(f"{k}: {joined}")
+            else:
+                flat_vals.append(f"{k}: {v}")
         if flat_vals:
-            parts.append("Domain: " + "; ".join(flat_vals))
+            parts.append("Domain Profile: " + "; ".join(flat_vals))
     elif isinstance(domain_profile_raw, list):
         cleaned = [str(item).strip() for item in domain_profile_raw if str(item).strip()]
         if cleaned:
             domain_profile = cleaned[0]
-            parts.append("Domain: " + ", ".join(cleaned))
+            parts.append("Domain Profile: " + ", ".join(cleaned))
+
+    taxonomy = manifest.get("taxonomy")
+    if isinstance(taxonomy, dict):
+        tax_domain = taxonomy.get("domain")
+        if isinstance(tax_domain, str) and tax_domain.strip():
+            if domain_profile is None:
+                domain_profile = tax_domain.strip()
+            parts.append(f"Taxonomy Domain: {tax_domain.strip()}")
 
     target_user = claims.get("target_user")
     if isinstance(target_user, str) and target_user.strip():
