@@ -21,7 +21,12 @@ from sal_indexer.metadata import (
     extract_signer_public_key,
     merge_manifest_overlay,
 )
-from sal_indexer.tailer import LogEntry, TLogTailer
+from sal_indexer.tailer import (
+    CheckpointMismatchError,
+    LogEntry,
+    TLogTailer,
+    validate_checkpoint_continuity,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -407,14 +412,27 @@ class IndexerWorker:
         """Poll SAL-log once and process all newly available entries. Returns count processed."""
         state = self.db.get_sync_state()
         last_indexed_leaf = int(state["last_indexed_leaf"])
+        previous_origin = state.get("last_checkpoint_origin")
 
-        checkpoint, entries = await self.tailer.fetch_new_entries(last_indexed_leaf)
+        checkpoint = await self.tailer.fetch_checkpoint()
+        validate_checkpoint_continuity(
+            checkpoint,
+            last_indexed_leaf=last_indexed_leaf,
+            expected_origin=self.settings.log_origin,
+            previous_origin=previous_origin,
+        )
+
+        _, entries = await self.tailer.fetch_new_entries(last_indexed_leaf, checkpoint=checkpoint)
         if not entries:
-            if checkpoint.tree_size != int(state["last_checkpoint_size"]):
+            if (
+                checkpoint.tree_size != int(state["last_checkpoint_size"])
+                or checkpoint.origin != previous_origin
+            ):
                 self.db.update_sync_state(
                     last_indexed_leaf=last_indexed_leaf,
                     last_checkpoint_size=checkpoint.tree_size,
                     last_checkpoint_root=checkpoint.root_hash,
+                    last_checkpoint_origin=checkpoint.origin,
                 )
             return 0
 
@@ -426,14 +444,16 @@ class IndexerWorker:
                 last_indexed_leaf=last_indexed_leaf,
                 last_checkpoint_size=checkpoint.tree_size,
                 last_checkpoint_root=checkpoint.root_hash,
+                last_checkpoint_origin=checkpoint.origin,
             )
             processed += 1
 
         logger.info(
-            "Synced %d new entries (last_indexed_leaf=%d, tree_size=%d).",
+            "Synced %d new entries (last_indexed_leaf=%d, tree_size=%d, origin=%s).",
             processed,
             last_indexed_leaf,
             checkpoint.tree_size,
+            checkpoint.origin,
         )
         return processed
 
@@ -466,6 +486,16 @@ class IndexerWorker:
                         consecutive_failures,
                     )
                 consecutive_failures = 0
+            except CheckpointMismatchError as exc:
+                consecutive_failures += 1
+                delay = min(base_interval * (2 ** min(consecutive_failures - 1, 6)), max_backoff)
+                logger.error("%s (retrying in %.1fs)", exc, delay)
+                if consecutive_failures >= self.settings.worker_alert_failure_threshold:
+                    await self.alerter.notify(
+                        error_class="worker_sync:CheckpointMismatchError",
+                        subject="[SAL-indexer] Upstream SAL-log origin or tree reset detected",
+                        body=f"{exc}\nLog URL: {self.settings.log_url}\nNext retry in {delay:.1f}s.",
+                    )
             except Exception as exc:
                 consecutive_failures += 1
                 error_class = type(exc).__name__

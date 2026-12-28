@@ -116,13 +116,23 @@ class Database:
             with conn.cursor() as cur:
                 cur.execute(self.queries.get("get_sync_state"))
                 row = cur.fetchone()
-        return dict(row) if row else {"last_indexed_leaf": -1, "last_checkpoint_size": 0, "last_checkpoint_root": None}
+        return (
+            dict(row)
+            if row
+            else {
+                "last_indexed_leaf": -1,
+                "last_checkpoint_size": 0,
+                "last_checkpoint_root": None,
+                "last_checkpoint_origin": None,
+            }
+        )
 
     def update_sync_state(
         self,
         last_indexed_leaf: int,
         last_checkpoint_size: int,
         last_checkpoint_root: str | None = None,
+        last_checkpoint_origin: str | None = None,
     ) -> None:
         with self.connection() as conn:
             with conn.cursor() as cur:
@@ -132,6 +142,7 @@ class Database:
                         "last_indexed_leaf": last_indexed_leaf,
                         "last_checkpoint_size": last_checkpoint_size,
                         "last_checkpoint_root": last_checkpoint_root,
+                        "last_checkpoint_origin": last_checkpoint_origin,
                     },
                 )
             conn.commit()
@@ -329,6 +340,62 @@ class Database:
                 cur.execute(self.queries.get("get_lineage_descendants"), {"leaf_index": leaf_index})
                 rows = cur.fetchall()
         return [dict(r) for r in rows]
+
+    def get_entry_direct_children(self, leaf_index: int) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(self.queries.get("get_entry_direct_children"), {"leaf_index": leaf_index})
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def browse_entries(
+        self,
+        *,
+        limit: int = 20,
+        offset: int = 0,
+        sort: str = "newest",
+        domain: str | None = None,
+        node_type: str | None = None,
+        verified: bool | None = None,
+    ) -> tuple[int, list[dict[str, Any]]]:
+        query_map = {
+            "newest": "browse_entries_newest",
+            "oldest": "browse_entries_oldest",
+            "most_children": "browse_entries_most_children",
+        }
+        query_name = query_map.get(sort, "browse_entries_newest")
+        filter_params = {
+            "domain": domain,
+            "node_type": node_type,
+            "verified": verified,
+        }
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(self.queries.get("browse_entries_count"), filter_params)
+                count_row = cur.fetchone()
+                total = int(count_row["total"]) if count_row else 0
+                cur.execute(
+                    self.queries.get(query_name),
+                    {**filter_params, "limit": limit, "offset": offset},
+                )
+                rows = cur.fetchall()
+        return total, [dict(r) for r in rows]
+
+    def get_index_stats(self) -> dict[str, int]:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(self.queries.get("get_index_stats"))
+                row = cur.fetchone()
+        if not row:
+            return {
+                "total_submissions": 0,
+                "roots": 0,
+                "branches": 0,
+                "leaves": 0,
+                "verified_projects": 0,
+                "pending_verdicts": 0,
+            }
+        return {k: int(v or 0) for k, v in row.items()}
 
     def upsert_metadata_overlay(
         self,

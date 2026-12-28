@@ -1,5 +1,5 @@
 -- name: get_sync_state
-SELECT last_indexed_leaf, last_checkpoint_size, last_checkpoint_root, updated_at
+SELECT last_indexed_leaf, last_checkpoint_size, last_checkpoint_root, last_checkpoint_origin, updated_at
 FROM sync_state
 WHERE id = 1;
 
@@ -8,6 +8,7 @@ UPDATE sync_state
 SET last_indexed_leaf = %(last_indexed_leaf)s,
     last_checkpoint_size = %(last_checkpoint_size)s,
     last_checkpoint_root = COALESCE(%(last_checkpoint_root)s, last_checkpoint_root),
+    last_checkpoint_origin = COALESCE(%(last_checkpoint_origin)s, last_checkpoint_origin),
     updated_at = NOW()
 WHERE id = 1;
 

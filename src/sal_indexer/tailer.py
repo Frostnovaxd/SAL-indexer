@@ -34,6 +34,44 @@ class LogEntry:
     raw_json: dict[str, Any]
 
 
+class CheckpointMismatchError(RuntimeError):
+    """Raised when the upstream SAL-log checkpoint origin changes or the tree size shrinks."""
+
+
+def validate_checkpoint_continuity(
+    checkpoint: Checkpoint,
+    *,
+    last_indexed_leaf: int,
+    expected_origin: str = "",
+    previous_origin: str | None = None,
+) -> None:
+    """Validate that the remote checkpoint origin and tree_size are continuous with local state."""
+    configured = expected_origin.strip()
+    if configured and checkpoint.origin != configured:
+        raise CheckpointMismatchError(
+            f"Upstream checkpoint origin mismatch: configured SAL_LOG_ORIGIN={configured!r}, "
+            f"but remote /checkpoint returned origin={checkpoint.origin!r}. "
+            "Verify SAL_LOG_URL / SAL_LOG_ORIGIN or reset the indexer database if switching logs."
+        )
+
+    prev = (previous_origin or "").strip()
+    if prev and checkpoint.origin != prev:
+        raise CheckpointMismatchError(
+            f"Upstream checkpoint origin changed from previously synced {prev!r} to {checkpoint.origin!r}. "
+            "If the upstream SAL-log was migrated or reset, wipe the indexer Postgres volume (or truncate "
+            "log_entries, index_v1_bge_m3, lineage_edges, verified_urls, metadata_overlays, pending_verdicts "
+            "and reset sync_state) before restarting."
+        )
+
+    if checkpoint.tree_size < last_indexed_leaf + 1:
+        raise CheckpointMismatchError(
+            f"Upstream Merkle tree shrank: remote tree_size={checkpoint.tree_size} < "
+            f"local last_indexed_leaf + 1 ({last_indexed_leaf + 1}). "
+            "This indicates the upstream SAL-log tree was wiped/reset. Reset the indexer database "
+            "(truncate tables and reset sync_state to last_indexed_leaf=-1, last_checkpoint_size=0) to re-sync cleanly."
+        )
+
+
 def parse_checkpoint(text: str) -> Checkpoint:
     """Parse a C2SP signed-note checkpoint body.
 
@@ -175,20 +213,24 @@ class TLogTailer:
             resp.raise_for_status()
             return parse_entry_bundle(resp.content)
 
-    async def fetch_new_entries(self, last_indexed_leaf: int) -> tuple[Checkpoint, list[LogEntry]]:
+    async def fetch_new_entries(
+        self,
+        last_indexed_leaf: int,
+        checkpoint: Checkpoint | None = None,
+    ) -> tuple[Checkpoint, list[LogEntry]]:
         """Fetch all entries with leaf_index in [last_indexed_leaf + 1, checkpoint.tree_size - 1]."""
-        checkpoint = await self.fetch_checkpoint()
+        cp = checkpoint if checkpoint is not None else await self.fetch_checkpoint()
         start_leaf = last_indexed_leaf + 1
-        if start_leaf >= checkpoint.tree_size:
-            return checkpoint, []
+        if start_leaf >= cp.tree_size:
+            return cp, []
 
         entries: list[LogEntry] = []
         first_tile = start_leaf // TILE_WIDTH
-        last_tile = (checkpoint.tree_size - 1) // TILE_WIDTH
+        last_tile = (cp.tree_size - 1) // TILE_WIDTH
 
         for tile_idx in range(first_tile, last_tile + 1):
             tile_start_leaf = tile_idx * TILE_WIDTH
-            remaining_in_tree = checkpoint.tree_size - tile_start_leaf
+            remaining_in_tree = cp.tree_size - tile_start_leaf
             partial_width = remaining_in_tree if remaining_in_tree < TILE_WIDTH else 0
 
             raw_payloads = await self.fetch_entry_tile(tile_idx, partial_width=partial_width)
@@ -202,11 +244,11 @@ class TLogTailer:
                 leaf_idx = tile_start_leaf + offset_in_tile
                 if leaf_idx < start_leaf:
                     continue
-                if leaf_idx >= checkpoint.tree_size:
+                if leaf_idx >= cp.tree_size:
                     break
                 entries.append(decode_log_entry(leaf_idx, payload))
 
-        return checkpoint, entries
+        return cp, entries
 
     def _client_context(self) -> _AsyncClientCtx:
         return _AsyncClientCtx(self._external_client, self._timeout)

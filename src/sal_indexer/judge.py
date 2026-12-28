@@ -183,6 +183,13 @@ def _is_reasoning_effort_error(status_code: int, body: str) -> bool:
     return "reasoning_effort" in lowered or "thinking_level" in lowered
 
 
+def _is_daily_quota_error(status_code: int, body: str) -> bool:
+    if status_code != 429:
+        return False
+    lowered = body.lower()
+    return "per day" in lowered or "requests per day" in lowered or "daily" in lowered
+
+
 class AIJudge:
     """Evaluates new SUBMISSION entries against top-K prior art using rubric-v0.1."""
 
@@ -487,6 +494,25 @@ class AIJudge:
                         request_body.pop("reasoning_effort", None)
                         stripped_reasoning_effort = True
                         continue
+
+                    # Daily quota 429: fail straight over to the next fallback model without burning retries
+                    if _is_daily_quota_error(resp.status_code, body_preview):
+                        if has_fallback:
+                            logger.warning(
+                                "Judge LLM model=%s hit daily quota (HTTP 429) for leaf %d; failing straight over to %s. Body: %s",
+                                model_name,
+                                candidate_leaf_index,
+                                self.model_chain[model_idx + 1],
+                                body_preview,
+                            )
+                            break
+                        logger.error(
+                            "Judge LLM model=%s hit daily quota (HTTP 429) for leaf %d and no fallback models remain. Body: %s",
+                            model_name,
+                            candidate_leaf_index,
+                            body_preview,
+                        )
+                        resp.raise_for_status()
 
                     retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
                     if retryable and attempt < self.max_retries:

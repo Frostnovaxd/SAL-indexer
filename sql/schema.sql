@@ -8,8 +8,11 @@ CREATE TABLE IF NOT EXISTS sync_state (
     last_indexed_leaf BIGINT NOT NULL DEFAULT -1,
     last_checkpoint_size BIGINT NOT NULL DEFAULT 0,
     last_checkpoint_root TEXT,
+    last_checkpoint_origin TEXT,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+ALTER TABLE sync_state ADD COLUMN IF NOT EXISTS last_checkpoint_origin TEXT;
 
 INSERT INTO sync_state (id, last_indexed_leaf, last_checkpoint_size)
 VALUES (1, -1, 0)

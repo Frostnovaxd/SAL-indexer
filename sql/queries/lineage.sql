@@ -48,7 +48,8 @@ WITH RECURSIVE ancestors AS (
         le.rationale,
         le.rubric_version,
         le.verdict_leaf_index,
-        0 AS depth
+        0 AS depth,
+        ARRAY[le.child_leaf_index] AS path
     FROM lineage_edges le
     WHERE le.child_leaf_index = %(leaf_index)s
 
@@ -62,10 +63,12 @@ WITH RECURSIVE ancestors AS (
         parent_le.rationale,
         parent_le.rubric_version,
         parent_le.verdict_leaf_index,
-        a.depth + 1 AS depth
+        a.depth + 1 AS depth,
+        a.path || parent_le.child_leaf_index
     FROM lineage_edges parent_le
     JOIN ancestors a ON parent_le.child_leaf_index = a.parent_leaf_index
     WHERE a.depth < 64
+      AND NOT (parent_le.child_leaf_index = ANY(a.path))
 )
 SELECT
     a.leaf_index,
@@ -77,6 +80,9 @@ SELECT
     a.verdict_leaf_index,
     a.depth,
     e.raw_json,
+    mo.latest_update_leaf_index AS metadata_update_leaf_index,
+    mo.updated_project,
+    mo.updated_identity_proofs,
     (
         SELECT COUNT(*)::BIGINT
         FROM lineage_edges c
@@ -84,7 +90,33 @@ SELECT
     ) AS children_count
 FROM ancestors a
 JOIN log_entries e ON e.leaf_index = a.leaf_index
+LEFT JOIN metadata_overlays mo ON mo.target_leaf_index = a.leaf_index
 ORDER BY a.depth DESC;
+
+-- name: get_entry_direct_children
+SELECT
+    le.child_leaf_index AS leaf_index,
+    le.parent_leaf_index,
+    le.relationship,
+    le.confidence,
+    le.rationale,
+    le.rubric_version,
+    le.verdict_leaf_index,
+    e.raw_json,
+    mo.latest_update_leaf_index AS metadata_update_leaf_index,
+    mo.updated_project,
+    mo.updated_identity_proofs,
+    (
+        SELECT COUNT(*)::BIGINT
+        FROM lineage_edges c
+        WHERE c.parent_leaf_index = le.child_leaf_index
+    ) AS children_count
+FROM lineage_edges le
+JOIN log_entries e ON e.leaf_index = le.child_leaf_index
+LEFT JOIN metadata_overlays mo ON mo.target_leaf_index = le.child_leaf_index
+WHERE le.parent_leaf_index = %(leaf_index)s
+  AND e.event_type = 'SUBMISSION'
+ORDER BY le.child_leaf_index ASC;
 
 -- name: get_lineage_descendants
 WITH RECURSIVE descendants AS (
@@ -96,7 +128,8 @@ WITH RECURSIVE descendants AS (
         le.rationale,
         le.rubric_version,
         le.verdict_leaf_index,
-        0 AS depth
+        0 AS depth,
+        ARRAY[le.child_leaf_index] AS path
     FROM lineage_edges le
     WHERE le.child_leaf_index = %(leaf_index)s
 
@@ -110,10 +143,12 @@ WITH RECURSIVE descendants AS (
         child_le.rationale,
         child_le.rubric_version,
         child_le.verdict_leaf_index,
-        d.depth + 1 AS depth
+        d.depth + 1 AS depth,
+        d.path || child_le.child_leaf_index
     FROM lineage_edges child_le
     JOIN descendants d ON child_le.parent_leaf_index = d.leaf_index
     WHERE d.depth < 64
+      AND NOT (child_le.child_leaf_index = ANY(d.path))
 )
 SELECT
     d.leaf_index,

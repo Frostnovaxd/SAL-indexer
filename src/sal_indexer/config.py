@@ -41,8 +41,12 @@ class Settings(BaseSettings):
 
     # Upstream SAL-log (tlog-tiles)
     log_url: str = Field(
-        default="https://sal.arflabs.dev",
+        default="https://sal-log.arflabs.dev",
         description="Base URL of the upstream SAL-log tlog-tiles server.",
+    )
+    log_origin: str = Field(
+        default="",
+        description="Optional expected C2SP checkpoint origin string (SAL_LOG_ORIGIN). If set, origin mismatches fail loudly.",
     )
     log_submit_path: str = Field(
         default="/v1/submit",
@@ -51,6 +55,10 @@ class Settings(BaseSettings):
     log_auth_token: str = Field(
         default="",
         description="Optional Bearer token sent in Authorization header when POSTing to SAL-log (SAL_LOG_AUTH_TOKEN).",
+    )
+    site_url: str = Field(
+        default="https://sal.arflabs.dev",
+        description="Public web explorer URL used in docs and metadata links (SAL_SITE_URL).",
     )
     poll_interval_seconds: float = Field(
         default=10.0,
@@ -204,9 +212,13 @@ class Settings(BaseSettings):
         ge=1024,
         description="Maximum allowed HTTP request body size in bytes (HTTP 413 if exceeded).",
     )
+    cors_origins: str = Field(
+        default="https://sal.arflabs.dev,http://localhost:5173",
+        description="Comma-separated list of allowed CORS origins (SAL_CORS_ORIGINS).",
+    )
     log_level: str = Field(default="INFO")
 
-    @field_validator("log_url", "public_entry_base_url", mode="before")
+    @field_validator("log_url", "site_url", "public_entry_base_url", mode="before")
     @classmethod
     def _ensure_http_scheme(cls, value: str) -> str:
         if isinstance(value, str):

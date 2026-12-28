@@ -34,9 +34,9 @@ services:
         condition: service_healthy
     environment:
       SAL_DATABASE_URL: ${SAL_DATABASE_URL:-postgresql://${POSTGRES_USER:-sal}:${POSTGRES_PASSWORD:-sal}@db:5432/${POSTGRES_DB:-sal_indexer}}
-      SAL_LOG_URL: ${SAL_LOG_URL:-https://sal.arflabs.dev}
-      SAL_LOG_SUBMIT_PATH: ${SAL_LOG_SUBMIT_PATH:-/v1/submit}
-      SAL_LOG_AUTH_TOKEN: ${SAL_LOG_AUTH_TOKEN:-}
+      SAL_LOG_URL: ${SAL_LOG_URL:-https://sal-log.arflabs.dev}
+      SAL_SITE_URL: ${SAL_SITE_URL:-https://sal.arflabs.dev}
+      SAL_CORS_ORIGINS: ${SAL_CORS_ORIGINS:-https://sal.arflabs.dev,http://localhost:5173}
       SAL_EMBEDDING_MODEL: ${SAL_EMBEDDING_MODEL:-BAAI/bge-m3}
       SAL_EMBEDDING_DEVICE: ${SAL_EMBEDDING_DEVICE:-cpu}
       SAL_EMBEDDING_MOCK: ${SAL_EMBEDDING_MOCK:-false}
@@ -63,9 +63,11 @@ services:
         condition: service_started
     environment:
       SAL_DATABASE_URL: ${SAL_DATABASE_URL:-postgresql://${POSTGRES_USER:-sal}:${POSTGRES_PASSWORD:-sal}@db:5432/${POSTGRES_DB:-sal_indexer}}
-      SAL_LOG_URL: ${SAL_LOG_URL:-https://sal.arflabs.dev}
+      SAL_LOG_URL: ${SAL_LOG_URL:-https://sal-log.arflabs.dev}
+      SAL_LOG_ORIGIN: ${SAL_LOG_ORIGIN:-}
       SAL_LOG_SUBMIT_PATH: ${SAL_LOG_SUBMIT_PATH:-/v1/submit}
       SAL_LOG_AUTH_TOKEN: ${SAL_LOG_AUTH_TOKEN:-}
+      SAL_SITE_URL: ${SAL_SITE_URL:-https://sal.arflabs.dev}
       SAL_POLL_INTERVAL_SECONDS: ${SAL_POLL_INTERVAL_SECONDS:-10}
       SAL_EMBEDDING_MODEL: ${SAL_EMBEDDING_MODEL:-BAAI/bge-m3}
       SAL_EMBEDDING_DEVICE: ${SAL_EMBEDDING_DEVICE:-cpu}

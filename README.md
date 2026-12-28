@@ -37,13 +37,19 @@ With `docker-compose.override.yml` applied automatically on local machines:
 
 ### Pointing at Any Live `SAL-log` Instance
 
-Set `SAL_LOG_URL` in `.env` (or your container environment) to the base URL of any live `SAL-log` instance that serves `/checkpoint` and `/tile/entries/...`. The canonical public log is `https://sal.arflabs.dev`:
+Set `SAL_LOG_URL` in `.env` (or your container environment) to the base URL of any live `SAL-log` instance that serves `/checkpoint` and `/tile/entries/...`. Public reference endpoints:
+
+- **Transparency Log (`SAL-log`):** `https://sal-log.arflabs.dev`
+- **Read API (`SAL-indexer`):** `https://sal-api.arflabs.dev`
+- **Web Explorer:** `https://sal.arflabs.dev`
 
 ```bash
-SAL_LOG_URL=https://sal.arflabs.dev
+SAL_LOG_URL=https://sal-log.arflabs.dev
+SAL_SITE_URL=https://sal.arflabs.dev
+SAL_CORS_ORIGINS=https://sal.arflabs.dev,http://localhost:5173
 ```
 
-The worker tracks its progress in the `sync_state` table (`last_indexed_leaf`, `last_checkpoint_size`) and resumes cleanly across restarts.
+The worker tracks its progress in the `sync_state` table (`last_indexed_leaf`, `last_checkpoint_size`, `last_checkpoint_origin`) and resumes cleanly across restarts. If `SAL_LOG_ORIGIN` is set (or if a previously synced origin changes or the remote `tree_size` shrinks), the worker logs an explicit error instead of silently skipping or corrupting local state.
 
 ---
 
@@ -96,6 +102,23 @@ SAL_ALERT_TO=ops@yourdomain.com
 
 Alerts are disabled automatically if any of these three variables is unset.
 
+### Resetting After an Upstream Merkle Tree Wipe
+
+If the upstream `SAL-log` tree is wiped or re-initialized with a new origin or smaller `tree_size`, reset the indexer database before restarting so it re-indexes from leaf `0`:
+
+```bash
+# Option A: Truncate tables in-place (keeps Postgres volume & extensions)
+docker compose exec db psql -U sal -d sal_indexer -c "
+  TRUNCATE log_entries, index_v1_bge_m3, lineage_edges, verified_urls, metadata_overlays, pending_verdicts CASCADE;
+  UPDATE sync_state SET last_indexed_leaf = -1, last_checkpoint_size = 0, last_checkpoint_root = NULL, last_checkpoint_origin = NULL WHERE id = 1;
+"
+
+# Option B: Wipe the Postgres volume completely
+docker compose down
+docker volume rm <project>_sal_indexer_pgdata
+docker compose up -d
+```
+
 ---
 
 ## Read API Reference
@@ -107,21 +130,43 @@ Returns database connectivity, sync progress, and the active embedding model.
 curl http://localhost:8082/healthz
 ```
 
+### `GET /v1/stats`
+Returns aggregate ledger and index counts (`total_submissions`, `roots`, `branches`, `leaves`, `verified_projects`, `pending_verdicts`, `last_indexed_leaf`, `log_tree_size`, `embedding_model`). `log_tree_size` is cached briefly to avoid hammering `SAL-log`.
+
+```bash
+curl http://localhost:8082/v1/stats
+```
+
+### `GET /v1/entries`
+Paginated browse over indexed `SUBMISSION` entries without invoking `BAAI/bge-m3`.
+Supports `limit` (`1`–`100`, default `20`), `offset` (`>= 0`, default `0`), `sort` (`newest` | `oldest` | `most_children`), `domain`, `node_type` (`Root` | `Branch` | `Leaf`), and `verified` (`true` | `false`).
+
+```bash
+curl "http://localhost:8082/v1/entries?limit=20&offset=0&sort=newest&verified=true"
+```
+
 ### `GET /v1/search`
-Embeds `q` with `BAAI/bge-m3` and returns the closest matching submissions with cosine similarity scores, dynamic node types (`Root` / `Branch` / `Leaf`), and verified canonical URLs.
+Embeds `q` (max 1,000 chars) with `BAAI/bge-m3` and returns the closest matching submissions (max `limit=50`) with cosine similarity scores, dynamic node types (`Root` / `Branch` / `Leaf`), effective overlaid `project` metadata, and verified canonical URLs.
 
 ```bash
 curl "http://localhost:8082/v1/search?q=tamper-evident+software+authenticity+ledger&limit=10"
 
 # Filter by domain_profile
-curl "http://localhost:8082/v1/search?q=transparency+log&domain=developer-tools&limit=5"
+curl "http://localhost:8082/v1/search?q=transparency+log&domain=general_software&limit=5"
 ```
 
 ### `GET /v1/entry/{leaf_index}`
-Returns the full raw manifest, current verdict, dynamic node type, parent leaf index, children count, and `verified_urls`.
+Returns the effective manifest (with active `METADATA_UPDATE` overlays applied), current verdict, dynamic node type, parent leaf index, children count, `metadata_update_leaf_index`, and `verified_urls`.
 
 ```bash
 curl http://localhost:8082/v1/entry/0
+```
+
+### `GET /v1/entry/{leaf_index}/lineage`
+Returns `{ entry, ancestors, children }` for a `SUBMISSION` leaf (`404` for missing or non-`SUBMISSION` leaves), with cycle-safe upstream `ancestors` in `Root -> Parent` order and direct `children`.
+
+```bash
+curl http://localhost:8082/v1/entry/1/lineage
 ```
 
 ### `GET /v1/lineage/{leaf_index}`
@@ -129,6 +174,13 @@ Returns the full upstream ancestry chain to `Root` and the nested downstream des
 
 ```bash
 curl http://localhost:8082/v1/lineage/1
+```
+
+### `GET /v1/badge/{leaf_index}.svg`
+Returns a Shields-style `flat` SVG badge (`Root · Verified`, `Root · Unverified`, `Branch · #<parent>`, `Leaf · #<parent>`, `Pending`, or `Not Found` with HTTP `404`), with strict SVG security headers (`X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; ...`) and inline rendering.
+
+```bash
+curl -i http://localhost:8082/v1/badge/0.svg
 ```
 
 ---
