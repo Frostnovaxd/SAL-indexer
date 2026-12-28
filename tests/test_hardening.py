@@ -170,3 +170,51 @@ async def test_resend_alerter_throttling_and_headers() -> None:
             now[0] += 1201.0
             assert await alerter.notify("worker_sync:ConnectError", "Subj 4", "Body 4") is True
             assert route.call_count == 3
+
+
+@pytest.mark.asyncio
+async def test_backlink_skips_well_known_on_shared_forge_hosts() -> None:
+    with respx.mock(assert_all_called=False) as router:
+        repo_route = router.get("https://github.com/org/repo").mock(
+            return_value=httpx.Response(200, text="<html>README without backlink</html>")
+        )
+        gh_well_known = router.get("https://github.com/.well-known/sal.txt").mock(
+            return_value=httpx.Response(200, text="sal-entry:9")
+        )
+        custom_page = router.get("https://example.org/docs").mock(
+            return_value=httpx.Response(200, text="<html>Docs without inline link</html>")
+        )
+        custom_well_known = router.get("https://example.org/.well-known/sal.txt").mock(
+            return_value=httpx.Response(200, text="sal-entry:9\n")
+        )
+        pages_site = router.get("https://jj-vcs.github.io/").mock(
+            return_value=httpx.Response(200, text="<html>No inline link</html>")
+        )
+        pages_well_known = router.get("https://jj-vcs.github.io/.well-known/sal.txt").mock(
+            return_value=httpx.Response(200, text="sal-entry:9\n")
+        )
+
+        async with httpx.AsyncClient() as client:
+            verifier = BacklinkVerifier(
+                public_entry_base_url="https://sal.arflabs.dev/entry",
+                client=client,
+            )
+            gh_res = await verifier.verify_url(9, "https://github.com/org/repo")
+            custom_res = await verifier.verify_url(9, "https://example.org/docs")
+            pages_res = await verifier.verify_url(9, "https://jj-vcs.github.io/")
+
+    # Shared host: fetched repo page, made ZERO requests to github.com/.well-known/sal.txt
+    assert repo_route.call_count == 1
+    assert gh_well_known.call_count == 0
+    assert gh_res.is_verified is False
+
+    # Custom domain & project subdomain (github.io): still probes /.well-known/sal.txt
+    assert custom_page.call_count == 1
+    assert custom_well_known.call_count == 1
+    assert custom_res.is_verified is True
+    assert custom_res.verification_method == "well_known"
+
+    assert pages_site.call_count == 1
+    assert pages_well_known.call_count == 1
+    assert pages_res.is_verified is True
+    assert pages_res.verification_method == "well_known"

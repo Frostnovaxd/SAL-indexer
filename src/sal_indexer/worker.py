@@ -555,6 +555,7 @@ def build_worker(settings: Settings | None = None) -> tuple[Database, IndexerWor
         public_entry_base_url=cfg.public_entry_base_url,
         timeout=cfg.backlink_timeout_seconds,
         max_response_bytes=cfg.backlink_max_response_bytes,
+        skip_well_known_hosts=cfg.backlink_skip_well_known_hosts,
     )
     alerter = ResendAlerter(
         api_key=cfg.resend_api_key,

@@ -164,6 +164,13 @@ class Settings(BaseSettings):
         ge=1024,
         description="Maximum response bytes streamed per backlink/well-known HTTP fetch (default 512 KiB).",
     )
+    backlink_skip_well_known_hosts: str = Field(
+        default=(
+            "github.com,gitlab.com,bitbucket.org,codeberg.org,crates.io,"
+            "pypi.org,npmjs.com,www.npmjs.com,pkg.go.dev,hub.docker.com,sourceforge.net"
+        ),
+        description="Comma-separated shared multi-tenant hosts where /.well-known/sal.txt probes are skipped.",
+    )
     public_entry_base_url: str = Field(
         default="https://sal.arflabs.dev/entry",
         description="Public base URL prefix expected in backlinks and /.well-known/sal.txt.",

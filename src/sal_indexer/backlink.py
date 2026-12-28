@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any, Literal
 from urllib.parse import urlparse
@@ -12,6 +13,33 @@ import httpx
 logger = logging.getLogger(__name__)
 
 VerificationMethod = Literal["backlink", "well_known"]
+
+DEFAULT_SHARED_FORGE_HOSTS: frozenset[str] = frozenset(
+    {
+        "github.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "codeberg.org",
+        "crates.io",
+        "pypi.org",
+        "npmjs.com",
+        "www.npmjs.com",
+        "pkg.go.dev",
+        "hub.docker.com",
+        "sourceforge.net",
+    }
+)
+
+
+def parse_host_set(raw: str | Iterable[str] | None) -> frozenset[str]:
+    """Parse a comma-separated string or iterable of hostnames into a lowercase frozenset."""
+    if raw is None:
+        return DEFAULT_SHARED_FORGE_HOSTS
+    if isinstance(raw, str):
+        items = raw.split(",")
+    else:
+        items = list(raw)
+    return frozenset(str(h).strip().lower() for h in items if str(h).strip())
 
 
 @dataclass(frozen=True)
@@ -100,11 +128,13 @@ class BacklinkVerifier:
         public_entry_base_url: str = "https://sal.arflabs.dev/entry",
         timeout: float = 10.0,
         max_response_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+        skip_well_known_hosts: str | Iterable[str] | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.public_entry_base_url = public_entry_base_url.rstrip("/")
         self.timeout = timeout
         self.max_response_bytes = max_response_bytes
+        self.skip_well_known_hosts = parse_host_set(skip_well_known_hosts)
         self._external_client = client
 
     async def verify_url(self, leaf_index: int, url: str) -> BacklinkResult:
@@ -129,8 +159,18 @@ class BacklinkVerifier:
             except httpx.HTTPError as exc:
                 logger.debug("Backlink fetch failed for %s: %s", url, exc)
 
-            # 2. Fallback to /.well-known/sal.txt on the same origin (streamed with size cap)
+            # 2. Fallback to /.well-known/sal.txt on the same origin (skip shared multi-tenant forges)
             parsed = urlparse(url)
+            hostname = (parsed.hostname or "").lower()
+            if hostname in self.skip_well_known_hosts:
+                logger.debug("Skipping /.well-known/sal.txt probe for shared host %s.", hostname)
+                return BacklinkResult(
+                    leaf_index=leaf_index,
+                    url=url,
+                    is_verified=False,
+                    verification_method=None,
+                )
+
             well_known_url = f"{parsed.scheme}://{parsed.netloc}/.well-known/sal.txt"
             try:
                 wk_status, wk_body = await _fetch_capped_text(
