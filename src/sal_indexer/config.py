@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -132,6 +132,16 @@ class Settings(BaseSettings):
     api_host: str = Field(default="0.0.0.0")
     api_port: int = Field(default=8000, ge=1, le=65535)
     log_level: str = Field(default="INFO")
+
+    @field_validator("log_url", "public_entry_base_url", mode="before")
+    @classmethod
+    def _ensure_http_scheme(cls, value: str) -> str:
+        if isinstance(value, str):
+            trimmed = value.strip()
+            if trimmed and not trimmed.startswith(("http://", "https://")):
+                return f"https://{trimmed}"
+            return trimmed
+        return value
 
 
 def get_settings() -> Settings:
