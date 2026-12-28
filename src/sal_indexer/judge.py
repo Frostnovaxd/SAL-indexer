@@ -6,6 +6,7 @@ import asyncio
 import base64
 import json
 import logging
+import math
 import random
 import re
 from collections.abc import Callable, Sequence
@@ -57,31 +58,107 @@ def _strip_json_fences(content: str) -> str:
     return text
 
 
-def sign_verdict_payload(payload: dict[str, Any], private_key_b64: str) -> dict[str, Any]:
-    """Attach an Ed25519 signature over canonical JSON of a VERDICT payload.
+def canonicalize_jcs(obj: Any) -> bytes:
+    """Serialize a JSON-compatible Python object per RFC 8785 (JCS).
 
-    `private_key_b64` must be a base64-encoded 32-byte raw Ed25519 seed.
+    Matches Go's `gowebpki/jcs` byte-for-byte:
+    - Object keys sorted by UTF-16 code units.
+    - Integer-valued finite floats (e.g. `1.0`, `0.0`) serialized as integers (`1`, `0`).
+    - Compact UTF-8 output (`ensure_ascii=False`, no insignificant whitespace).
     """
-    seed = base64.b64decode(private_key_b64)
-    if len(seed) != 32:
-        raise ValueError(f"Expected 32-byte Ed25519 private key seed, got {len(seed)} bytes")
 
-    private_key = Ed25519PrivateKey.from_private_bytes(seed)
+    def _serialize(value: Any) -> str:
+        if value is None:
+            return "null"
+        if isinstance(value, bool):
+            return "true" if value else "false"
+        if isinstance(value, int):
+            return str(value)
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError(f"RFC 8785 does not permit non-finite float: {value!r}")
+            if value == 0.0:
+                return "0"
+            if value.is_integer() and abs(value) < 1e21:
+                return str(int(value))
+            return json.dumps(value)
+        if isinstance(value, str):
+            return json.dumps(value, ensure_ascii=False)
+        if isinstance(value, (list, tuple)):
+            return "[" + ",".join(_serialize(item) for item in value) + "]"
+        if isinstance(value, dict):
+            sorted_keys = sorted(
+                value.keys(),
+                key=lambda k: str(k).encode("utf-16-be"),
+            )
+            items = [
+                f"{json.dumps(str(k), ensure_ascii=False)}:{_serialize(value[k])}"
+                for k in sorted_keys
+            ]
+            return "{" + ",".join(items) + "}"
+        raise TypeError(f"Unsupported type for JCS canonicalization: {type(value).__name__}")
+
+    return _serialize(obj).encode("utf-8")
+
+
+def load_ed25519_private_key(private_key_b64: str) -> Ed25519PrivateKey:
+    """Decode and validate a base64 / base64url Ed25519 private key (32-byte seed or 64-byte key)."""
+    raw_str = (private_key_b64 or "").strip()
+    if not raw_str:
+        raise ValueError("SAL_JUDGE_PRIVATE_KEY_B64 is empty or unset.")
+
+    padded = raw_str + "=" * (-len(raw_str) % 4)
+    decoded: bytes | None = None
+    for decoder in (base64.b64decode, base64.urlsafe_b64decode):
+        try:
+            candidate = decoder(padded)
+            if len(candidate) in (32, 64):
+                decoded = candidate
+                break
+        except Exception:
+            continue
+
+    if decoded is None:
+        raise ValueError(
+            "SAL_JUDGE_PRIVATE_KEY_B64 must be a base64-encoded 32-byte Ed25519 seed (or 64-byte key)."
+        )
+    seed = decoded[:32]
+    return Ed25519PrivateKey.from_private_bytes(seed)
+
+
+def sign_verdict_payload(payload: dict[str, Any], private_key_b64: str) -> dict[str, Any]:
+    """Attach an Ed25519 `signer` block over RFC 8785 canonical JSON of a VERDICT payload."""
+    private_key = load_ed25519_private_key(private_key_b64)
     public_key_bytes = private_key.public_key().public_bytes(
         encoding=Encoding.Raw,
         format=PublicFormat.Raw,
     )
 
-    canonical_body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    body_to_sign = {k: v for k, v in payload.items() if k != "signer"}
+    canonical_body = canonicalize_jcs(body_to_sign)
     signature = private_key.sign(canonical_body)
 
-    signed = dict(payload)
+    signed = dict(body_to_sign)
     signed["signer"] = {
         "key_algorithm": "ed25519",
         "public_key": "ed25519:" + base64.b64encode(public_key_bytes).decode("ascii"),
         "signature": base64.b64encode(signature).decode("ascii"),
     }
     return signed
+
+
+def build_submit_envelope(signed_event: dict[str, Any], private_key_b64: str) -> dict[str, Any]:
+    """Wrap a signed SAL event in SAL-log's `POST /v1/submit` envelope: `{"event": ..., "signature": ...}`.
+
+    SAL-log verifies the envelope `signature` over `RFC 8785(event)` using `event.signer.public_key`.
+    """
+    private_key = load_ed25519_private_key(private_key_b64)
+    canonical_event = canonicalize_jcs(signed_event)
+    envelope_sig = private_key.sign(canonical_event)
+    return {
+        "event": signed_event,
+        "signature": base64.b64encode(envelope_sig).decode("ascii"),
+    }
 
 
 def parse_fallback_models(raw: str | Sequence[str] | None) -> list[str]:
@@ -121,6 +198,8 @@ class AIJudge:
         judge_id: str = "sal-judge-default",
         private_key_b64: str = "",
         log_url: str = "",
+        log_submit_path: str = "/v1/submit",
+        log_auth_token: str = "",
         timeout: float = 45.0,
         fallback_models: str | Sequence[str] = "",
         reasoning_effort: str = "",
@@ -149,6 +228,8 @@ class AIJudge:
         self.judge_id = judge_id
         self.private_key_b64 = private_key_b64
         self.log_url = log_url.rstrip("/")
+        self.log_submit_path = "/" + (log_submit_path.strip().lstrip("/") or "v1/submit")
+        self.log_auth_token = log_auth_token.strip()
         self.timeout = timeout
         self.reasoning_effort = reasoning_effort.strip()
         self.min_similarity = float(min_similarity)
@@ -454,6 +535,11 @@ class AIJudge:
 
     def build_verdict_event(self, verdict: JudgeVerdict) -> dict[str, Any]:
         """Convert a JudgeVerdict into a SAL events-v0.1.schema.json compliant VERDICT event."""
+        rationale = (verdict.rationale or "").strip()
+        if len(rationale) < 20:
+            rationale = (
+                f"{rationale} (Automated SAL {verdict.relationship} classification.)"
+            ).strip()
         return {
             "spec_version": "0.1",
             "event_type": "VERDICT",
@@ -465,27 +551,59 @@ class AIJudge:
             "embedding_model": verdict.embedding_model,
             "judge_model": verdict.model,
             "matched_candidates": list(verdict.matched_candidates),
-            "rationale": verdict.rationale,
+            "rationale": rationale,
         }
 
-    async def submit_live_verdict(self, verdict: JudgeVerdict) -> dict[str, Any]:
-        """Sign the VERDICT with Ed25519 and POST it to SAL-log (used in live mode)."""
-        if not self.private_key_b64:
-            raise ValueError("SAL_JUDGE_PRIVATE_KEY_B64 must be configured in live judge mode.")
+    def build_signed_verdict_event(self, verdict: JudgeVerdict) -> dict[str, Any]:
+        """Build and Ed25519-sign a SAL events-v0.1.schema.json VERDICT event."""
+        event = self.build_verdict_event(verdict)
+        return sign_verdict_payload(event, self.private_key_b64)
+
+    def build_signed_submit_envelope(self, verdict: JudgeVerdict) -> dict[str, Any]:
+        """Build the full `{"event": ..., "signature": ...}` envelope for SAL-log `POST /v1/submit`."""
+        signed_event = self.build_signed_verdict_event(verdict)
+        return build_submit_envelope(signed_event, self.private_key_b64)
+
+    async def submit_signed_event(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """POST a pre-signed VERDICT envelope (or signed event) to `<SAL_LOG_URL><SAL_LOG_SUBMIT_PATH>`."""
         if not self.log_url:
             raise ValueError("SAL_LOG_URL must be configured in live judge mode.")
 
-        event = self.build_verdict_event(verdict)
-        signed_event = sign_verdict_payload(event, self.private_key_b64)
+        if "event" in payload and "signature" in payload:
+            envelope = payload
+            leaf_idx = (payload.get("event") or {}).get("submission_leaf_index")
+        else:
+            envelope = build_submit_envelope(payload, self.private_key_b64)
+            leaf_idx = payload.get("submission_leaf_index")
+
+        submit_url = f"{self.log_url}{self.log_submit_path}"
+        headers = {"Content-Type": "application/json"}
+        if self.log_auth_token:
+            headers["Authorization"] = f"Bearer {self.log_auth_token}"
 
         async with self._client_context() as client:
             resp = await client.post(
-                f"{self.log_url}/v1/entries",
-                json=signed_event,
+                submit_url,
+                headers=headers,
+                json=envelope,
                 timeout=httpx.Timeout(self.timeout),
             )
-            resp.raise_for_status()
+            if not (200 <= resp.status_code < 300):
+                body_preview = (resp.text or "")[:500]
+                logger.error(
+                    "SAL-log verdict submission failed (HTTP %d) at %s for submission_leaf_index=%s. Body: %s",
+                    resp.status_code,
+                    submit_url,
+                    leaf_idx,
+                    body_preview,
+                )
+                resp.raise_for_status()
             return resp.json() if resp.content else {"status": "submitted"}
+
+    async def submit_live_verdict(self, verdict: JudgeVerdict) -> dict[str, Any]:
+        """Sign the VERDICT with Ed25519 and POST the JCS envelope to SAL-log (used in live mode)."""
+        envelope = self.build_signed_submit_envelope(verdict)
+        return await self.submit_signed_event(envelope)
 
     def _client_context(self) -> _AsyncClientCtx:
         return _AsyncClientCtx(self._external_client, self.timeout)

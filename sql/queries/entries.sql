@@ -140,3 +140,43 @@ WHERE e.event_type = 'SUBMISSION'
   )
 ORDER BY e.leaf_index ASC
 LIMIT %(limit)s;
+
+-- name: upsert_pending_verdict
+INSERT INTO pending_verdicts (submission_leaf_index, signed_payload, attempts, last_error, updated_at)
+VALUES (%(submission_leaf_index)s, %(signed_payload)s::jsonb, %(attempts)s, %(last_error)s, NOW())
+ON CONFLICT (submission_leaf_index) DO UPDATE
+SET signed_payload = EXCLUDED.signed_payload,
+    attempts = pending_verdicts.attempts + 1,
+    last_error = EXCLUDED.last_error,
+    updated_at = NOW();
+
+-- name: get_pending_verdicts
+SELECT submission_leaf_index, signed_payload, attempts, last_error, updated_at
+FROM pending_verdicts
+ORDER BY submission_leaf_index ASC
+LIMIT %(limit)s;
+
+-- name: get_unlogged_verdicts
+SELECT
+    le.child_leaf_index AS submission_leaf_index,
+    le.parent_leaf_index,
+    le.relationship,
+    le.confidence,
+    le.rationale,
+    le.rubric_version,
+    pv.signed_payload
+FROM lineage_edges le
+LEFT JOIN pending_verdicts pv ON pv.submission_leaf_index = le.child_leaf_index
+WHERE le.verdict_leaf_index IS NULL
+ORDER BY le.child_leaf_index ASC
+LIMIT %(limit)s;
+
+-- name: set_verdict_leaf_index
+UPDATE lineage_edges
+SET verdict_leaf_index = %(verdict_leaf_index)s,
+    updated_at = NOW()
+WHERE child_leaf_index = %(child_leaf_index)s;
+
+-- name: delete_pending_verdict
+DELETE FROM pending_verdicts
+WHERE submission_leaf_index = %(submission_leaf_index)s;

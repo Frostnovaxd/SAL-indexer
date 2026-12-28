@@ -44,6 +44,14 @@ class Settings(BaseSettings):
         default="https://sal.arflabs.dev",
         description="Base URL of the upstream SAL-log tlog-tiles server.",
     )
+    log_submit_path: str = Field(
+        default="/v1/submit",
+        description="Submission endpoint path on SAL-log for live VERDICT events (SAL_LOG_SUBMIT_PATH).",
+    )
+    log_auth_token: str = Field(
+        default="",
+        description="Optional Bearer token sent in Authorization header when POSTing to SAL-log (SAL_LOG_AUTH_TOKEN).",
+    )
     poll_interval_seconds: float = Field(
         default=10.0,
         ge=0.5,

@@ -7,6 +7,7 @@ import logging
 import signal
 import time
 from typing import Any
+from urllib.parse import urlparse
 
 from sal_indexer.alerts import ResendAlerter
 from sal_indexer.backlink import BacklinkVerifier
@@ -14,7 +15,7 @@ from sal_indexer.config import Settings, get_settings
 from sal_indexer.db import Database
 from sal_indexer.embedder import BGEM3Embedder
 from sal_indexer.graph import LineageGraph
-from sal_indexer.judge import AIJudge
+from sal_indexer.judge import AIJudge, JudgeVerdict, load_ed25519_private_key
 from sal_indexer.metadata import (
     extract_allowed_project_updates,
     extract_signer_public_key,
@@ -23,6 +24,31 @@ from sal_indexer.metadata import (
 from sal_indexer.tailer import LogEntry, TLogTailer
 
 logger = logging.getLogger(__name__)
+
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+
+def validate_judge_startup_config(settings: Settings) -> None:
+    """Validate judge mode configuration at startup (fail fast in live mode; warn in non-local dry-run)."""
+    if not settings.judge_enabled:
+        return
+
+    if settings.judge_mode == "dry-run":
+        host = (urlparse(settings.log_url).hostname or "").lower()
+        if host and host not in _LOCAL_HOSTS:
+            logger.warning(
+                "SAL_JUDGE_MODE=dry-run is active while SAL_LOG_URL=%s is non-local; "
+                "verdicts will be stored locally only and NOT published to SAL-log.",
+                settings.log_url,
+            )
+        return
+
+    # live mode: fail fast on missing/invalid Ed25519 signing key or missing auth token
+    load_ed25519_private_key(settings.judge_private_key_b64)
+    if not settings.log_auth_token.strip():
+        raise ValueError(
+            "SAL_LOG_AUTH_TOKEN must be configured when SAL_JUDGE_MODE=live."
+        )
 
 
 class IndexerWorker:
@@ -172,24 +198,20 @@ class IndexerWorker:
             candidate_manifest=manifest,
             prior_art=prior_art,
         )
-        if self.settings.judge_mode == "live" and verdict.model != "bge-m3-prefilter":
-            await self.judge.submit_live_verdict(verdict)
-            logger.info(
-                "Submitted signed live VERDICT for leaf %d -> %s (parent=%s).",
-                leaf_index,
-                verdict.relationship,
-                verdict.parent_leaf_index,
-            )
+        # Persist verdict locally immediately so a failed SAL-log POST never loses work or re-triggers the LLM
+        self.db.upsert_lineage_edge(
+            child_leaf_index=verdict.target_leaf_index,
+            parent_leaf_index=verdict.parent_leaf_index,
+            relationship=verdict.relationship,
+            confidence=verdict.confidence,
+            rationale=verdict.rationale,
+            rubric_version=verdict.rubric_version,
+            verdict_leaf_index=None,
+        )
+
+        if self.settings.judge_mode == "live":
+            await self._publish_live_verdict(verdict)
         else:
-            self.db.upsert_lineage_edge(
-                child_leaf_index=verdict.target_leaf_index,
-                parent_leaf_index=verdict.parent_leaf_index,
-                relationship=verdict.relationship,
-                confidence=verdict.confidence,
-                rationale=verdict.rationale,
-                rubric_version=verdict.rubric_version,
-                verdict_leaf_index=None,
-            )
             logger.info(
                 "Stored %s VERDICT for leaf %d -> %s (parent=%s, model=%s).",
                 "prefilter" if verdict.model == "bge-m3-prefilter" else "dry-run",
@@ -198,6 +220,63 @@ class IndexerWorker:
                 verdict.parent_leaf_index,
                 verdict.model,
             )
+
+    async def _publish_live_verdict(
+        self,
+        verdict: JudgeVerdict | None = None,
+        *,
+        submission_leaf_index: int | None = None,
+        cached_envelope: dict[str, Any] | None = None,
+    ) -> int | None:
+        """Sign (if needed), cache in pending_verdicts, POST to SAL-log, and record returned leaf_index."""
+        if cached_envelope is not None:
+            envelope = cached_envelope
+            leaf_idx = (
+                submission_leaf_index
+                if submission_leaf_index is not None
+                else int((cached_envelope.get("event") or {}).get("submission_leaf_index", -1))
+            )
+        elif verdict is not None:
+            envelope = self.judge.build_signed_submit_envelope(verdict)
+            leaf_idx = verdict.target_leaf_index
+        else:
+            raise ValueError("Either verdict or cached_envelope must be provided.")
+
+        if hasattr(self.db, "upsert_pending_verdict"):
+            self.db.upsert_pending_verdict(
+                submission_leaf_index=leaf_idx,
+                signed_payload=envelope,
+                attempts=0,
+                last_error=None,
+            )
+
+        try:
+            resp = await self.judge.submit_signed_event(envelope)
+            returned_leaf = resp.get("leaf_index") if isinstance(resp, dict) else None
+            if returned_leaf is not None and hasattr(self.db, "set_verdict_leaf_index"):
+                self.db.set_verdict_leaf_index(leaf_idx, int(returned_leaf))
+            if hasattr(self.db, "delete_pending_verdict"):
+                self.db.delete_pending_verdict(leaf_idx)
+            logger.info(
+                "Submitted signed live VERDICT for leaf %d -> log leaf %s.",
+                leaf_idx,
+                returned_leaf,
+            )
+            return int(returned_leaf) if returned_leaf is not None else None
+        except Exception as exc:
+            if hasattr(self.db, "upsert_pending_verdict"):
+                self.db.upsert_pending_verdict(
+                    submission_leaf_index=leaf_idx,
+                    signed_payload=envelope,
+                    attempts=1,
+                    last_error=str(exc)[:500],
+                )
+            logger.error(
+                "Failed to POST live VERDICT for leaf %d; cached in pending_verdicts for retry without re-invoking LLM: %s",
+                leaf_idx,
+                exc,
+            )
+            return None
 
     async def _verify_backlinks_for_leaf(self, leaf_index: int, manifest: dict[str, Any]) -> None:
         results = await self.backlink_verifier.verify_manifest(leaf_index, manifest)
@@ -228,6 +307,37 @@ class IndexerWorker:
                     backfilled_urls += 1
                 except Exception:
                     logger.exception("Backfill backlink verification failed for leaf %d.", leaf_idx)
+
+        if self.settings.judge_enabled and self.settings.judge_mode == "live":
+            # Backfill already-judged submissions whose verdict has not yet been logged (verdict_leaf_index IS NULL)
+            unlogged_rows: list[dict[str, Any]] = []
+            if hasattr(self.db, "get_unlogged_verdicts"):
+                unlogged_rows = self.db.get_unlogged_verdicts(limit=limit)
+            elif hasattr(self.db, "get_pending_verdicts"):
+                unlogged_rows = self.db.get_pending_verdicts(limit=limit)
+
+            for row in unlogged_rows:
+                sub_leaf = int(row["submission_leaf_index"])
+                cached_payload = row.get("signed_payload")
+                if cached_payload:
+                    await self._publish_live_verdict(
+                        submission_leaf_index=sub_leaf,
+                        cached_envelope=cached_payload,
+                    )
+                else:
+                    reconstructed = JudgeVerdict(
+                        target_leaf_index=sub_leaf,
+                        parent_leaf_index=row.get("parent_leaf_index"),
+                        relationship=row.get("relationship", "ROOT"),
+                        confidence=float(row.get("confidence") if row.get("confidence") is not None else 1.0),
+                        rationale=row.get("rationale") or "Historical verdict backfilled to SAL-log.",
+                        rubric_version=row.get("rubric_version") or self.settings.judge_rubric_version,
+                        judge_id=self.settings.judge_id,
+                        model="bge-m3-prefilter" if row.get("parent_leaf_index") is None else self.settings.judge_model,
+                        embedding_model=self.settings.embedding_model,
+                        matched_candidates=(),
+                    )
+                    await self._publish_live_verdict(reconstructed)
 
         if self.settings.judge_enabled:
             missing_verdict_rows = self.db.get_submissions_missing_verdicts(limit=limit)
@@ -404,6 +514,8 @@ def build_worker(settings: Settings | None = None) -> tuple[Database, IndexerWor
         judge_id=cfg.judge_id,
         private_key_b64=cfg.judge_private_key_b64,
         log_url=cfg.log_url,
+        log_submit_path=cfg.log_submit_path,
+        log_auth_token=cfg.log_auth_token,
         timeout=cfg.judge_timeout_seconds,
         reasoning_effort=cfg.judge_reasoning_effort,
         min_similarity=cfg.judge_min_similarity,
@@ -438,6 +550,7 @@ async def _run_cli() -> None:
         level=getattr(logging, settings.log_level.upper(), logging.INFO),
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
+    validate_judge_startup_config(settings)
     db, worker = build_worker(settings)
     db.open()
     db.init_schema()

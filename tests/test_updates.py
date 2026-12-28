@@ -743,3 +743,416 @@ def test_default_judge_timeout_and_retry_budget() -> None:
     assert s.judge_timeout_seconds == 45.0
     assert s.judge_max_retries == 1
     assert s.judge_fallback_models == ""
+
+
+@pytest.mark.asyncio
+async def test_submit_live_verdict_posts_to_v1_submit_with_auth_and_valid_signature(tmp_path: Path) -> None:
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+    from sal_indexer.judge import JudgeVerdict, canonicalize_jcs
+
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON.", encoding="utf-8")
+
+    priv = Ed25519PrivateKey.generate()
+    priv_b64 = base64.b64encode(priv.private_bytes_raw()).decode("ascii")
+
+    verdict = JudgeVerdict(
+        target_leaf_index=3,
+        parent_leaf_index=0,
+        relationship="EVOLUTION",
+        confidence=1.0,  # integer-valued float: RFC 8785 JCS must serialize as `1`, not `1.0`
+        rationale="Builds on leaf 0 with distributed verification capabilities.",
+        rubric_version="rubric-v0.1",
+        judge_id="sal-judge-1",
+        model="gemini-3.1-flash-lite",
+        embedding_model="BAAI/bge-m3",
+        matched_candidates=({"leaf_index": 0, "similarity_score": 0.84},),
+    )
+
+    with respx.mock() as router:
+        route = router.post("https://sal.arflabs.dev/v1/submit").mock(
+            return_value=httpx.Response(201, json={"leaf_index": 4})
+        )
+        async with httpx.AsyncClient() as client:
+            judge = AIJudge(
+                api_url="https://api.openai.com/v1",
+                api_key="llm-key",
+                model="gemini-3.1-flash-lite",
+                rubric_path=rubric,
+                mode="live",
+                private_key_b64=priv_b64,
+                log_url="https://sal.arflabs.dev",
+                log_auth_token="sal-secret-token",
+                client=client,
+            )
+            result = await judge.submit_live_verdict(verdict)
+
+    assert result == {"leaf_index": 4}
+    assert route.call_count == 1
+    req = route.calls[0].request
+    assert str(req.url) == "https://sal.arflabs.dev/v1/submit"
+    assert req.headers["Authorization"] == "Bearer sal-secret-token"
+
+    envelope = json.loads(req.content.decode("utf-8"))
+    assert set(envelope.keys()) == {"event", "signature"}
+    event = envelope["event"]
+    assert set(event.keys()) == {
+        "spec_version",
+        "event_type",
+        "submission_leaf_index",
+        "classification",
+        "parent_leaf_index",
+        "confidence",
+        "rubric_version",
+        "embedding_model",
+        "judge_model",
+        "matched_candidates",
+        "rationale",
+        "signer",
+    }
+    assert event["event_type"] == "VERDICT"
+    assert event["submission_leaf_index"] == 3
+    assert event["classification"] == "EVOLUTION"
+    assert event["judge_model"] == "gemini-3.1-flash-lite"
+
+    # Verify SAL-log's exact envelope verification: signature over RFC 8785 JCS of full `event`
+    signer = event["signer"]
+    assert signer["key_algorithm"] == "ed25519"
+    pub_raw = base64.b64decode(signer["public_key"].removeprefix("ed25519:"))
+    env_sig_raw = base64.b64decode(envelope["signature"])
+    canonical_event = canonicalize_jcs(event)
+    assert b'"confidence":1,' in canonical_event
+    Ed25519PublicKey.from_public_bytes(pub_raw).verify(env_sig_raw, canonical_event)
+
+
+def test_startup_fail_fast_validation_for_live_and_dry_run_warning(caplog: pytest.LogCaptureFixture) -> None:
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    from sal_indexer.worker import validate_judge_startup_config
+
+    # Live mode missing private key -> fails fast
+    with pytest.raises(ValueError, match="SAL_JUDGE_PRIVATE_KEY_B64"):
+        validate_judge_startup_config(
+            Settings(judge_mode="live", judge_private_key_b64="", log_auth_token="tok")
+        )
+
+    # Live mode invalid base64 / wrong length key -> fails fast
+    with pytest.raises(ValueError, match="SAL_JUDGE_PRIVATE_KEY_B64"):
+        validate_judge_startup_config(
+            Settings(judge_mode="live", judge_private_key_b64="not-a-valid-key", log_auth_token="tok")
+        )
+
+    valid_key = base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode("ascii")
+
+    # Live mode missing SAL_LOG_AUTH_TOKEN -> fails fast
+    with pytest.raises(ValueError, match="SAL_LOG_AUTH_TOKEN"):
+        validate_judge_startup_config(
+            Settings(judge_mode="live", judge_private_key_b64=valid_key, log_auth_token="")
+        )
+
+    # Live mode with both valid key and token -> passes
+    validate_judge_startup_config(
+        Settings(judge_mode="live", judge_private_key_b64=valid_key, log_auth_token="tok")
+    )
+
+    # Non-local dry-run logs a clear warning
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        validate_judge_startup_config(
+            Settings(judge_mode="dry-run", log_url="https://sal.arflabs.dev")
+        )
+    assert any("dry-run" in r.message and "sal.arflabs.dev" in r.message for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_live_mode_publishes_genesis_prefilter_and_backfills_unlogged_idempotently(tmp_path: Path) -> None:
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON.", encoding="utf-8")
+    priv_b64 = base64.b64encode(Ed25519PrivateKey.generate().private_bytes_raw()).decode("ascii")
+
+    class _FullLiveDB(_OverlayTestDB):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pending: dict[int, dict[str, Any]] = {}
+
+        def upsert_pending_verdict(
+            self,
+            submission_leaf_index: int,
+            signed_payload: dict[str, Any],
+            attempts: int = 0,
+            last_error: str | None = None,
+        ) -> None:
+            self.pending[submission_leaf_index] = {
+                "submission_leaf_index": submission_leaf_index,
+                "signed_payload": signed_payload,
+                "attempts": attempts,
+                "last_error": last_error,
+            }
+
+        def delete_pending_verdict(self, submission_leaf_index: int) -> None:
+            self.pending.pop(submission_leaf_index, None)
+
+        def set_verdict_leaf_index(self, child_leaf_index: int, verdict_leaf_index: int) -> None:
+            edge = self.edges[child_leaf_index]
+            self.upsert_lineage_edge(
+                child_leaf_index=edge.child_leaf_index,
+                parent_leaf_index=edge.parent_leaf_index,
+                relationship=edge.relationship,
+                confidence=edge.confidence,
+                rationale=edge.rationale,
+                rubric_version=edge.rubric_version,
+                verdict_leaf_index=verdict_leaf_index,
+            )
+
+        def get_unlogged_verdicts(self, limit: int = 50) -> list[dict[str, Any]]:
+            rows = []
+            for idx, edge in sorted(self.edges.items()):
+                if edge.verdict_leaf_index is None:
+                    pv = self.pending.get(idx) or {}
+                    rows.append(
+                        {
+                            "submission_leaf_index": idx,
+                            "parent_leaf_index": edge.parent_leaf_index,
+                            "relationship": edge.relationship,
+                            "confidence": edge.confidence,
+                            "rationale": edge.rationale,
+                            "rubric_version": edge.rubric_version,
+                            "signed_payload": pv.get("signed_payload"),
+                        }
+                    )
+            return rows[:limit]
+
+    db = _FullLiveDB()
+    embedder = BGEM3Embedder(mock=True)
+    settings = Settings(
+        embedding_mock=True,
+        judge_mode="live",
+        judge_min_similarity=0.99,  # force pre-filter ROOT on leaf 1 too
+        backlink_enabled=False,
+    )
+
+    m0 = {
+        "spec_version": "0.1",
+        "event_type": "SUBMISSION",
+        "project": {"name": "Genesis"},
+        "claims": {"problem_statement": "Genesis software provenance", "functional_claims": ["Log"]},
+        "domain_profile": {"profile_type": "general_software"},
+    }
+    m1 = {
+        "spec_version": "0.1",
+        "event_type": "SUBMISSION",
+        "project": {"name": "Unrelated"},
+        "claims": {"problem_statement": "Recipe book organizer", "functional_claims": ["Recipes"]},
+        "domain_profile": {"profile_type": "general_software"},
+    }
+
+    # Seed Genesis leaf 0 as already judged locally with verdict_leaf_index=None (historical unlogged verdict)
+    db.insert_log_entry(0, "SUBMISSION", m0)
+    vec0, txt0, dom0 = embedder.embed_manifest(m0)
+    db.upsert_embedding(0, vec0, txt0, dom0)
+    db.upsert_lineage_edge(
+        0, None, "ROOT", 1.0, "No prior-art submissions exist in the ledger before this entry.", "rubric-v0.1", None
+    )
+
+    llm_url = "https://api.openai.com/v1/chat/completions"
+    submit_url = "https://sal.arflabs.dev/v1/submit"
+
+    with respx.mock(assert_all_called=False) as router:
+        llm_route = router.post(llm_url).mock(return_value=httpx.Response(500, text="Should not call LLM"))
+        submit_route = router.post(submit_url).mock(
+            side_effect=[
+                httpx.Response(201, json={"leaf_index": 10}),  # backfill of Genesis #0
+                httpx.Response(201, json={"leaf_index": 11}),  # live pre-filter ROOT of leaf #1
+            ]
+        )
+
+        async with httpx.AsyncClient() as client:
+            worker = IndexerWorker(
+                settings=settings,
+                db=db,  # type: ignore[arg-type]
+                tailer=TLogTailer(base_url="https://sal.arflabs.dev", client=client),
+                embedder=embedder,
+                judge=AIJudge(
+                    api_url=llm_url,
+                    api_key="k",
+                    model="gpt-4o-mini",
+                    rubric_path=rubric,
+                    mode="live",
+                    private_key_b64=priv_b64,
+                    log_url="https://sal.arflabs.dev",
+                    log_auth_token="tok",
+                    min_similarity=0.99,
+                    client=client,
+                ),
+                backlink_verifier=BacklinkVerifier(client=client),
+            )
+
+            # 1. Backfill submits unlogged Genesis #0 without calling LLM and stores verdict_leaf_index=10
+            await worker.backfill_missing()
+            assert llm_route.call_count == 0
+            assert submit_route.call_count == 1
+            assert db.edges[0].verdict_leaf_index == 10
+
+            # 2. Second backfill does NOT re-submit Genesis #0 (verdict_leaf_index is now set!)
+            await worker.backfill_missing()
+            assert submit_route.call_count == 1
+
+            # 3. New submission leaf #1 hits pre-filter ROOT and STILL publishes to /v1/submit in live mode
+            await worker.process_entry(LogEntry(leaf_index=1, event_type="SUBMISSION", raw_json=m1))
+            assert llm_route.call_count == 0
+            assert submit_route.call_count == 2
+            assert db.edges[1].verdict_leaf_index == 11
+
+            # 4. Tailer later ingests VERDICT leaf 11 idempotently (no duplicate edges, no re-judging)
+            verdict_leaf_11 = {
+                "spec_version": "0.1",
+                "event_type": "VERDICT",
+                "submission_leaf_index": 1,
+                "classification": "ROOT",
+                "parent_leaf_index": None,
+                "confidence": 0.95,
+                "rubric_version": "rubric-v0.1",
+                "embedding_model": "BAAI/bge-m3",
+                "judge_model": "bge-m3-prefilter",
+                "matched_candidates": [],
+                "rationale": "Pre-filter ROOT verdict ingested from log.",
+            }
+            await worker.process_entry(LogEntry(leaf_index=11, event_type="VERDICT", raw_json=verdict_leaf_11))
+            assert db.edges[1].verdict_leaf_index == 11
+            assert submit_route.call_count == 2
+            assert llm_route.call_count == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_live_post_caches_pending_verdict_and_retries_without_llm(tmp_path: Path) -> None:
+    import base64
+    from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON.", encoding="utf-8")
+
+    priv = Ed25519PrivateKey.generate()
+    priv_b64 = base64.b64encode(priv.private_bytes_raw()).decode("ascii")
+
+    class _PendingVerdictDB(_OverlayTestDB):
+        def __init__(self) -> None:
+            super().__init__()
+            self.pending: dict[int, dict[str, Any]] = {}
+
+        def upsert_pending_verdict(
+            self,
+            submission_leaf_index: int,
+            signed_payload: dict[str, Any],
+            attempts: int = 0,
+            last_error: str | None = None,
+        ) -> None:
+            self.pending[submission_leaf_index] = {
+                "submission_leaf_index": submission_leaf_index,
+                "signed_payload": signed_payload,
+                "attempts": attempts,
+                "last_error": last_error,
+            }
+
+        def get_pending_verdicts(self, limit: int = 50) -> list[dict[str, Any]]:
+            return list(self.pending.values())[:limit]
+
+        def delete_pending_verdict(self, submission_leaf_index: int) -> None:
+            self.pending.pop(submission_leaf_index, None)
+
+    db = _PendingVerdictDB()
+    embedder = BGEM3Embedder(mock=True)
+    settings = Settings(
+        embedding_mock=True,
+        judge_mode="live",
+        judge_min_similarity=0.0,
+        backlink_enabled=False,
+    )
+
+    m0 = {
+        "spec_version": "0.1",
+        "event_type": "SUBMISSION",
+        "project": {"name": "Base"},
+        "claims": {"problem_statement": "Base ledger", "functional_claims": ["Log"]},
+        "domain_profile": {"profile_type": "general_software"},
+    }
+    m1 = {
+        "spec_version": "0.1",
+        "event_type": "SUBMISSION",
+        "project": {"name": "Child"},
+        "claims": {"problem_statement": "Base ledger", "functional_claims": ["Log", "UI"]},
+        "domain_profile": {"profile_type": "general_software"},
+    }
+    db.insert_log_entry(0, "SUBMISSION", m0)
+    vec0, txt0, dom0 = embedder.embed_manifest(m0)
+    db.upsert_embedding(0, vec0, txt0, dom0)
+    db.upsert_lineage_edge(0, None, "ROOT", 1.0, "Genesis", "rubric-v0.1", None)
+
+    llm_url = "https://api.openai.com/v1/chat/completions"
+    submit_url = "https://sal.arflabs.dev/v1/submit"
+
+    with respx.mock() as router:
+        llm_route = router.post(llm_url).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "classification": "EVOLUTION",
+                                        "parent_leaf_index": 0,
+                                        "confidence": 0.9,
+                                        "rationale": "Extends leaf 0 with UI claims.",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        )
+        # First POST to /v1/submit fails with 500; retry during backfill succeeds with 201
+        submit_route = router.post(submit_url).mock(
+            side_effect=[
+                httpx.Response(500, text="Temporary SAL-log error"),
+                httpx.Response(201, json={"leaf_index": 2}),
+            ]
+        )
+
+        async with httpx.AsyncClient() as client:
+            worker = IndexerWorker(
+                settings=settings,
+                db=db,  # type: ignore[arg-type]
+                tailer=TLogTailer(base_url="https://sal.arflabs.dev", client=client),
+                embedder=embedder,
+                judge=AIJudge(
+                    api_url=llm_url,
+                    api_key="k",
+                    model="gpt-4o-mini",
+                    rubric_path=rubric,
+                    mode="live",
+                    private_key_b64=priv_b64,
+                    log_url="https://sal.arflabs.dev",
+                    min_similarity=0.0,
+                    client=client,
+                ),
+                backlink_verifier=BacklinkVerifier(client=client),
+            )
+
+            # Ingest leaf 1: LLM runs once, POST fails, verdict preserved locally + queued in pending_verdicts
+            await worker.process_entry(LogEntry(leaf_index=1, event_type="SUBMISSION", raw_json=m1))
+            assert llm_route.call_count == 1
+            assert submit_route.call_count == 1
+            assert 1 in db.edges
+            assert 1 in db.pending
+
+            # Backfill flushes pending verdict to /v1/submit WITHOUT calling the LLM again
+            await worker.backfill_missing()
+            assert llm_route.call_count == 1
+            assert submit_route.call_count == 2
+            assert 1 not in db.pending

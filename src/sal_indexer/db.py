@@ -383,3 +383,58 @@ class Database:
                 )
                 rows = cur.fetchall()
         return [dict(r) for r in rows]
+
+    def upsert_pending_verdict(
+        self,
+        submission_leaf_index: int,
+        signed_payload: dict[str, Any],
+        attempts: int = 0,
+        last_error: str | None = None,
+    ) -> None:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self.queries.get("upsert_pending_verdict"),
+                    {
+                        "submission_leaf_index": submission_leaf_index,
+                        "signed_payload": json.dumps(signed_payload),
+                        "attempts": attempts,
+                        "last_error": last_error,
+                    },
+                )
+            conn.commit()
+
+    def get_pending_verdicts(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(self.queries.get("get_pending_verdicts"), {"limit": limit})
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def get_unlogged_verdicts(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(self.queries.get("get_unlogged_verdicts"), {"limit": limit})
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def set_verdict_leaf_index(self, child_leaf_index: int, verdict_leaf_index: int) -> None:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self.queries.get("set_verdict_leaf_index"),
+                    {
+                        "child_leaf_index": child_leaf_index,
+                        "verdict_leaf_index": verdict_leaf_index,
+                    },
+                )
+            conn.commit()
+
+    def delete_pending_verdict(self, submission_leaf_index: int) -> None:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self.queries.get("delete_pending_verdict"),
+                    {"submission_leaf_index": submission_leaf_index},
+                )
+            conn.commit()

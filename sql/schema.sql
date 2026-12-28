@@ -51,9 +51,12 @@ CREATE TABLE IF NOT EXISTS lineage_edges (
     confidence DOUBLE PRECISION,
     rationale TEXT,
     rubric_version TEXT,
-    verdict_leaf_index BIGINT REFERENCES log_entries(leaf_index) ON DELETE SET NULL,
+    verdict_leaf_index BIGINT,
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Allow recording verdict_leaf_index immediately upon POST /v1/submit before the tailer ingests the leaf
+ALTER TABLE lineage_edges DROP CONSTRAINT IF EXISTS lineage_edges_verdict_leaf_index_fkey;
 
 CREATE INDEX IF NOT EXISTS idx_lineage_edges_parent
     ON lineage_edges (parent_leaf_index);
@@ -78,4 +81,13 @@ CREATE TABLE IF NOT EXISTS metadata_overlays (
     updated_project JSONB NOT NULL DEFAULT '{}'::jsonb,
     updated_identity_proofs JSONB,
     applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- Queued live VERDICT payloads awaiting successful POST to SAL-log (prevents re-invoking LLM on log failure)
+CREATE TABLE IF NOT EXISTS pending_verdicts (
+    submission_leaf_index BIGINT PRIMARY KEY REFERENCES log_entries(leaf_index) ON DELETE CASCADE,
+    signed_payload JSONB NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
