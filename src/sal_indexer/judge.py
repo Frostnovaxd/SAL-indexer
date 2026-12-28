@@ -1,0 +1,272 @@
+"""Async AI Judge (rubric-v0.1) using an OpenAI-compatible LLM endpoint + optional Ed25519 signer."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+import httpx
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
+logger = logging.getLogger(__name__)
+
+Relationship = Literal["ROOT", "EVOLUTION", "PORT_OR_REBUILD"]
+VALID_RELATIONSHIPS = frozenset({"ROOT", "EVOLUTION", "PORT_OR_REBUILD"})
+
+
+@dataclass(frozen=True)
+class JudgeVerdict:
+    """Validated verdict produced by the AI Judge."""
+
+    target_leaf_index: int
+    parent_leaf_index: int | None
+    relationship: Relationship
+    confidence: float
+    rationale: str
+    rubric_version: str
+    judge_id: str
+    model: str
+
+
+def _strip_json_fences(content: str) -> str:
+    text = content.strip()
+    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, flags=re.DOTALL)
+    if fence_match:
+        return fence_match.group(1).strip()
+    return text
+
+
+def sign_verdict_payload(payload: dict[str, Any], private_key_b64: str) -> dict[str, Any]:
+    """Attach an Ed25519 signature over canonical JSON of a VERDICT payload.
+
+    `private_key_b64` must be a base64-encoded 32-byte raw Ed25519 seed.
+    """
+    seed = base64.b64decode(private_key_b64)
+    if len(seed) != 32:
+        raise ValueError(f"Expected 32-byte Ed25519 private key seed, got {len(seed)} bytes")
+
+    private_key = Ed25519PrivateKey.from_private_bytes(seed)
+    public_key_bytes = private_key.public_key().public_bytes(
+        encoding=Encoding.Raw,
+        format=PublicFormat.Raw,
+    )
+
+    canonical_body = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    signature = private_key.sign(canonical_body)
+
+    signed = dict(payload)
+    signed["signature"] = {
+        "algorithm": "ed25519",
+        "public_key_b64": base64.b64encode(public_key_bytes).decode("ascii"),
+        "signature_b64": base64.b64encode(signature).decode("ascii"),
+    }
+    return signed
+
+
+class AIJudge:
+    """Evaluates new SUBMISSION entries against top-K prior art using rubric-v0.1."""
+
+    def __init__(
+        self,
+        api_url: str,
+        api_key: str,
+        model: str,
+        rubric_path: Path,
+        rubric_version: str = "rubric-v0.1",
+        mode: Literal["dry-run", "live"] = "dry-run",
+        judge_id: str = "sal-judge-default",
+        private_key_b64: str = "",
+        log_url: str = "",
+        timeout: float = 60.0,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.api_url = api_url
+        self.api_key = api_key
+        self.model = model
+        self.rubric_path = rubric_path
+        self.rubric_version = rubric_version
+        self.mode = mode
+        self.judge_id = judge_id
+        self.private_key_b64 = private_key_b64
+        self.log_url = log_url.rstrip("/")
+        self.timeout = timeout
+        self._external_client = client
+        self._rubric_text: str | None = None
+
+    def load_rubric(self) -> str:
+        if self._rubric_text is None:
+            self._rubric_text = self.rubric_path.read_text(encoding="utf-8")
+        return self._rubric_text
+
+    def build_user_prompt(
+        self,
+        candidate_leaf_index: int,
+        candidate_manifest: dict[str, Any],
+        prior_art: list[dict[str, Any]],
+    ) -> str:
+        candidate_summary = {
+            "leaf_index": candidate_leaf_index,
+            "domain_profile": candidate_manifest.get("domain_profile"),
+            "project": candidate_manifest.get("project"),
+            "claims": candidate_manifest.get("claims"),
+        }
+        prior_summaries = [
+            {
+                "leaf_index": item["leaf_index"],
+                "similarity": round(float(item.get("similarity", 0.0)), 4),
+                "domain_profile": item.get("domain_profile"),
+                "indexed_text": item.get("indexed_text"),
+                "project": (item.get("raw_json") or {}).get("project"),
+            }
+            for item in prior_art
+        ]
+        return (
+            "Evaluate the following CANDIDATE manifest against the PRIOR_ART list.\n\n"
+            f"CANDIDATE:\n{json.dumps(candidate_summary, indent=2)}\n\n"
+            f"PRIOR_ART (sorted by semantic similarity, all leaf_index < {candidate_leaf_index}):\n"
+            f"{json.dumps(prior_summaries, indent=2)}"
+        )
+
+    def parse_verdict_json(
+        self,
+        raw_content: str,
+        candidate_leaf_index: int,
+        allowed_parent_ids: set[int],
+    ) -> JudgeVerdict:
+        cleaned = _strip_json_fences(raw_content)
+        data = json.loads(cleaned)
+
+        relationship = str(data.get("relationship", "ROOT")).upper()
+        if relationship not in VALID_RELATIONSHIPS:
+            raise ValueError(f"Invalid relationship from judge: {relationship!r}")
+
+        parent_raw = data.get("parent_leaf_index")
+        parent_leaf_index: int | None
+        if relationship == "ROOT":
+            parent_leaf_index = None
+        else:
+            if parent_raw is None:
+                raise ValueError(f"Relationship {relationship} requires a non-null parent_leaf_index")
+            parent_leaf_index = int(parent_raw)
+            if parent_leaf_index >= candidate_leaf_index or parent_leaf_index not in allowed_parent_ids:
+                raise ValueError(
+                    f"parent_leaf_index {parent_leaf_index} is not a valid prior-art candidate "
+                    f"for leaf {candidate_leaf_index}"
+                )
+
+        confidence = float(data.get("confidence", 0.5))
+        confidence = max(0.0, min(1.0, confidence))
+        rationale = str(data.get("rationale", "")).strip()
+
+        return JudgeVerdict(
+            target_leaf_index=candidate_leaf_index,
+            parent_leaf_index=parent_leaf_index,
+            relationship=relationship,  # type: ignore[arg-type]
+            confidence=confidence,
+            rationale=rationale,
+            rubric_version=self.rubric_version,
+            judge_id=self.judge_id,
+            model=self.model,
+        )
+
+    async def evaluate(
+        self,
+        candidate_leaf_index: int,
+        candidate_manifest: dict[str, Any],
+        prior_art: list[dict[str, Any]],
+    ) -> JudgeVerdict:
+        """Evaluate a candidate submission. Short-circuits to ROOT when there is no prior art."""
+        valid_prior = [p for p in prior_art if int(p["leaf_index"]) < candidate_leaf_index]
+        if not valid_prior:
+            return JudgeVerdict(
+                target_leaf_index=candidate_leaf_index,
+                parent_leaf_index=None,
+                relationship="ROOT",
+                confidence=1.0,
+                rationale="No prior-art submissions exist in the ledger before this entry.",
+                rubric_version=self.rubric_version,
+                judge_id=self.judge_id,
+                model=self.model,
+            )
+
+        rubric_text = self.load_rubric()
+        user_prompt = self.build_user_prompt(candidate_leaf_index, candidate_manifest, valid_prior)
+
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+
+        request_body = {
+            "model": self.model,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": rubric_text},
+                {"role": "user", "content": user_prompt},
+            ],
+        }
+
+        async with self._client_context() as client:
+            resp = await client.post(self.api_url, headers=headers, json=request_body)
+            resp.raise_for_status()
+            payload = resp.json()
+
+        content = payload["choices"][0]["message"]["content"]
+        allowed_ids = {int(p["leaf_index"]) for p in valid_prior}
+        return self.parse_verdict_json(content, candidate_leaf_index, allowed_ids)
+
+    def build_verdict_event(self, verdict: JudgeVerdict) -> dict[str, Any]:
+        """Convert a JudgeVerdict into a SAL VERDICT event body."""
+        return {
+            "event_type": "VERDICT",
+            "target_leaf_index": verdict.target_leaf_index,
+            "parent_leaf_index": verdict.parent_leaf_index,
+            "relationship": verdict.relationship,
+            "confidence": verdict.confidence,
+            "rationale": verdict.rationale,
+            "rubric_version": verdict.rubric_version,
+            "judge_id": verdict.judge_id,
+            "model": verdict.model,
+            "judged_at": datetime.now(timezone.utc).isoformat(),
+        }
+
+    async def submit_live_verdict(self, verdict: JudgeVerdict) -> dict[str, Any]:
+        """Sign the VERDICT with Ed25519 and POST it to SAL-log (used in live mode)."""
+        if not self.private_key_b64:
+            raise ValueError("SAL_JUDGE_PRIVATE_KEY_B64 must be configured in live judge mode.")
+        if not self.log_url:
+            raise ValueError("SAL_LOG_URL must be configured in live judge mode.")
+
+        event = self.build_verdict_event(verdict)
+        signed_event = sign_verdict_payload(event, self.private_key_b64)
+
+        async with self._client_context() as client:
+            resp = await client.post(f"{self.log_url}/v1/entries", json=signed_event)
+            resp.raise_for_status()
+            return resp.json() if resp.content else {"status": "submitted"}
+
+    def _client_context(self) -> _AsyncClientCtx:
+        return _AsyncClientCtx(self._external_client, self.timeout)
+
+
+class _AsyncClientCtx:
+    def __init__(self, external: httpx.AsyncClient | None, timeout: float) -> None:
+        self._external = external
+        self._timeout = timeout
+        self._owned: httpx.AsyncClient | None = None
+
+    async def __aenter__(self) -> httpx.AsyncClient:
+        if self._external is not None:
+            return self._external
+        self._owned = httpx.AsyncClient(timeout=self._timeout)
+        return self._owned
+
+    async def __aexit__(self, *args: Any) -> None:
+        if self._owned is not None:
+            await self._owned.aclose()

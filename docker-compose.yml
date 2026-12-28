@@ -1,0 +1,76 @@
+services:
+  db:
+    image: pgvector/pgvector:pg17
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sal}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sal}
+      POSTGRES_DB: ${POSTGRES_DB:-sal_indexer}
+    volumes:
+      - sal_indexer_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sal} -d ${POSTGRES_DB:-sal_indexer}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  indexer:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: sal-indexer:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      SAL_DATABASE_URL: ${SAL_DATABASE_URL:-postgresql://sal:sal@db:5432/sal_indexer}
+      SAL_LOG_URL: ${SAL_LOG_URL:-http://host.docker.internal:8080}
+      SAL_EMBEDDING_MODEL: ${SAL_EMBEDDING_MODEL:-BAAI/bge-m3}
+      SAL_EMBEDDING_DEVICE: ${SAL_EMBEDDING_DEVICE:-cpu}
+      SAL_EMBEDDING_MOCK: ${SAL_EMBEDDING_MOCK:-false}
+      SAL_API_HOST: 0.0.0.0
+      SAL_API_PORT: 8000
+      SAL_LOG_LEVEL: ${SAL_LOG_LEVEL:-INFO}
+    volumes:
+      - sal_hf_cache:/root/.cache/huggingface
+    expose:
+      - "8000"
+    command: ["sal-indexer-api"]
+
+  worker:
+    image: sal-indexer:latest
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      indexer:
+        condition: service_started
+    environment:
+      SAL_DATABASE_URL: ${SAL_DATABASE_URL:-postgresql://sal:sal@db:5432/sal_indexer}
+      SAL_LOG_URL: ${SAL_LOG_URL:-http://host.docker.internal:8080}
+      SAL_POLL_INTERVAL_SECONDS: ${SAL_POLL_INTERVAL_SECONDS:-10}
+      SAL_EMBEDDING_MODEL: ${SAL_EMBEDDING_MODEL:-BAAI/bge-m3}
+      SAL_EMBEDDING_DEVICE: ${SAL_EMBEDDING_DEVICE:-cpu}
+      SAL_EMBEDDING_MOCK: ${SAL_EMBEDDING_MOCK:-false}
+      SAL_JUDGE_ENABLED: ${SAL_JUDGE_ENABLED:-true}
+      SAL_JUDGE_MODE: ${SAL_JUDGE_MODE:-dry-run}
+      SAL_JUDGE_API_URL: ${SAL_JUDGE_API_URL:-https://api.openai.com/v1/chat/completions}
+      SAL_JUDGE_API_KEY: ${SAL_JUDGE_API_KEY:-}
+      SAL_JUDGE_MODEL: ${SAL_JUDGE_MODEL:-gpt-4o-mini}
+      SAL_JUDGE_TOP_K: ${SAL_JUDGE_TOP_K:-5}
+      SAL_JUDGE_RUBRIC_VERSION: ${SAL_JUDGE_RUBRIC_VERSION:-rubric-v0.1}
+      SAL_JUDGE_RUBRIC_PATH: /app/rubrics/rubric-v0.1.md
+      SAL_JUDGE_PRIVATE_KEY_B64: ${SAL_JUDGE_PRIVATE_KEY_B64:-}
+      SAL_JUDGE_ID: ${SAL_JUDGE_ID:-sal-judge-default}
+      SAL_BACKLINK_ENABLED: ${SAL_BACKLINK_ENABLED:-true}
+      SAL_BACKLINK_TIMEOUT_SECONDS: ${SAL_BACKLINK_TIMEOUT_SECONDS:-10}
+      SAL_PUBLIC_ENTRY_BASE_URL: ${SAL_PUBLIC_ENTRY_BASE_URL:-https://sal.example.org/entry}
+      SAL_LOG_LEVEL: ${SAL_LOG_LEVEL:-INFO}
+    volumes:
+      - sal_hf_cache:/root/.cache/huggingface
+    command: ["sal-indexer-worker"]
+
+volumes:
+  sal_indexer_pgdata:
+  sal_hf_cache:

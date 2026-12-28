@@ -1,0 +1,9 @@
+# Local development overrides (do not use in Coolify/production)
+services:
+  db:
+    ports:
+      - "5432:5432"
+
+  indexer:
+    ports:
+      - "8082:8000"

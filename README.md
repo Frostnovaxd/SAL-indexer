@@ -1,0 +1,124 @@
+# SAL-indexer
+
+Open-source semantic indexing, lineage graph, AI judging, and bidirectional backlink verification engine for **SAL (Software Authenticity Ledger)**.
+
+## Architecture
+
+`SAL-indexer` runs alongside any C2SP `tlog-tiles` compliant **`SAL-log`** server and maintains a PostgreSQL 17 + `pgvector` read model:
+
+1. **tlog-tiles Tailer (`tailer.py`)** — Polls `/checkpoint` and fetches new entry bundles (`/tile/entries/...`), storing immutable raw `SUBMISSION`, `VERDICT`, `DISPUTE`, and `DISPUTE_RESOLUTION` events in `log_entries`.
+2. **Semantic Embedder (`embedder.py`)** — Generates 1,024-dimensional unit-normalized dense embeddings with **`BAAI/bge-m3`** strictly over each submission's descriptive fields (`claims.target_user`, `claims.problem_statement`, `claims.functional_claims`, and `domain_profile`), indexed in `index_v1_bge_m3` with an HNSW cosine index.
+3. **Async AI Judge (`judge.py`)** — For each new `SUBMISSION`, retrieves the top-K (`k=5`) semantically closest *prior* submissions (`leaf_index < current_leaf_index`), evaluates them against `rubrics/rubric-v0.1.md` via any OpenAI-compatible `/v1/chat/completions` endpoint, and emits a `ROOT`, `EVOLUTION`, or `PORT_OR_REBUILD` verdict.
+4. **Bidirectional Backlink Verifier (`backlink.py`)** — Asynchronously inspects `project.canonical_urls` (and `project.url`) for either an inline backlink to the entry's SAL URL or a matching `/.well-known/sal.txt` declaration, recording verification status in `verified_urls`.
+5. **Dynamic Lineage Graph (`graph.py`)** — Resolves node types dynamically (`Root` when `parent_leaf_index IS NULL`, `Branch` when it has a parent and at least one child, `Leaf` when terminal) and cleanly re-parents entries in `lineage_edges` when an `UPHELD` `DISPUTE_RESOLUTION` arrives—without ever mutating `log_entries`.
+6. **FastAPI Read API (`api.py`)** — Exposes semantic search, entry lookup, and recursive ancestry/descendant graph endpoints for `SAL-mcp` and web portals.
+
+All SQL lives in plain static files under [`sql/schema.sql`](sql/schema.sql) and [`sql/queries/`](sql/queries/), executed directly via `psycopg` (v3).
+
+---
+
+## Quick Start (Local Development)
+
+Copy the example environment file and configure your upstream `SAL-log` URL:
+
+```bash
+cp .env.example .env
+```
+
+Start PostgreSQL (`pgvector/pgvector:pg17`), the Read API, and the background worker:
+
+```bash
+docker compose up --build
+```
+
+With `docker-compose.override.yml` applied automatically on local machines:
+- **Read API:** `http://localhost:8082`
+- **PostgreSQL:** `localhost:5432`
+
+### Pointing at Any Live `SAL-log` Instance
+
+Set `SAL_LOG_URL` in `.env` (or your container environment) to the base URL of any live `SAL-log` instance that serves `/checkpoint` and `/tile/entries/...`:
+
+```bash
+SAL_LOG_URL=https://log.sal.example.org
+```
+
+The worker tracks its progress in the `sync_state` table (`last_indexed_leaf`, `last_checkpoint_size`) and resumes cleanly across restarts.
+
+---
+
+## AI Judge Modes: `dry-run` vs. `live`
+
+Configure the judge via environment variables:
+
+| Variable | Description | Default |
+|---|---|---|
+| `SAL_JUDGE_ENABLED` | Enable or disable AI judging on new submissions | `true` |
+| `SAL_JUDGE_MODE` | `dry-run` or `live` | `dry-run` |
+| `SAL_JUDGE_API_URL` | OpenAI-compatible `/v1/chat/completions` URL | `https://api.openai.com/v1/chat/completions` |
+| `SAL_JUDGE_API_KEY` | Bearer API key for the LLM endpoint | *(empty)* |
+| `SAL_JUDGE_MODEL` | Model identifier | `gpt-4o-mini` |
+| `SAL_JUDGE_PRIVATE_KEY_B64` | Base64-encoded 32-byte Ed25519 private key seed (`live` mode only) | *(empty)* |
+
+- **Dry-Run Mode (`SAL_JUDGE_MODE=dry-run`):** Evaluates new `SUBMISSION` entries and stores the resulting verdict directly in local `lineage_edges` without writing back to `SAL-log`. Ideal for local development, rubric tuning, and read-only mirrors.
+- **Live Mode (`SAL_JUDGE_MODE=live`):** Signs each produced `VERDICT` payload with the judge's Ed25519 private key (`SAL_JUDGE_PRIVATE_KEY_B64`) and `POST`s it to `{SAL_LOG_URL}/v1/entries`. Once accepted by `SAL-log`, the tailer ingests the canonical `VERDICT` leaf and updates `lineage_edges`.
+
+---
+
+## Deploying with Coolify
+
+`docker-compose.yml` is Coolify-ready out of the box:
+- Uses `expose: ["8000"]` on `indexer` with no hardcoded host `ports:`.
+- Persists PostgreSQL data in `sal_indexer_pgdata`.
+- Mounts `sal_hf_cache:/root/.cache/huggingface` on both `indexer` and `worker` so `BAAI/bge-m3` weights are cached across redeploys.
+- Point Coolify directly at `docker-compose.yml` (excluding `docker-compose.override.yml`) and map your domain to the `indexer` service on port `8000`.
+
+---
+
+## Read API Reference
+
+### `GET /healthz`
+Returns database connectivity, sync progress, and the active embedding model.
+
+```bash
+curl http://localhost:8082/healthz
+```
+
+### `GET /v1/search`
+Embeds `q` with `BAAI/bge-m3` and returns the closest matching submissions with cosine similarity scores, dynamic node types (`Root` / `Branch` / `Leaf`), and verified canonical URLs.
+
+```bash
+curl "http://localhost:8082/v1/search?q=tamper-evident+software+authenticity+ledger&limit=10"
+
+# Filter by domain_profile
+curl "http://localhost:8082/v1/search?q=transparency+log&domain=developer-tools&limit=5"
+```
+
+### `GET /v1/entry/{leaf_index}`
+Returns the full raw manifest, current verdict, dynamic node type, parent leaf index, children count, and `verified_urls`.
+
+```bash
+curl http://localhost:8082/v1/entry/0
+```
+
+### `GET /v1/lineage/{leaf_index}`
+Returns the full upstream ancestry chain to `Root` and the nested downstream descendants tree.
+
+```bash
+curl http://localhost:8082/v1/lineage/1
+```
+
+---
+
+## Local Python Development & Testing
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e ".[dev]"
+pytest
+```
+
+## License
+
+Licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). See [LICENSE](LICENSE).
