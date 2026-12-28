@@ -1,8 +1,8 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://raw.githubusercontent.com/Frostnovaxd/SAL-spec/main/schemas/events-v0.1.schema.json",
-  "title": "SAL Transparency Log Events (v0.1)",
-  "description": "Discriminated union JSON Schema for all append-only event payloads logged in SAL-log: SUBMISSION, VERDICT, DISPUTE, and DISPUTE_RESOLUTION.",
+  "title": "SAL Transparency Log Events (v0.1.2)",
+  "description": "Discriminated union JSON Schema for all append-only event payloads logged in SAL-log: SUBMISSION, VERDICT, DISPUTE, DISPUTE_RESOLUTION, and METADATA_UPDATE.",
   "oneOf": [
     {
       "$ref": "manifest-v0.1.schema.json"
@@ -15,6 +15,9 @@
     },
     {
       "$ref": "#/$defs/dispute_resolution_event"
+    },
+    {
+      "$ref": "#/$defs/metadata_update_event"
     }
   ],
   "$defs": {
@@ -353,6 +356,163 @@
         },
         "signer": {
           "$ref": "#/$defs/ed25519_signer"
+        }
+      }
+    },
+    "identity_proof": {
+      "type": "object",
+      "description": "Verifiable proof binding an Ed25519 public key to a domain or Git identity (matches signer.identity_proofs items in manifest-v0.1.schema.json).",
+      "additionalProperties": false,
+      "required": [
+        "type",
+        "value"
+      ],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": [
+            "well_known_dns",
+            "signed_git_commit"
+          ],
+          "description": "Identity proof mechanism: 'well_known_dns' (https://<domain>/.well-known/sal.txt) or 'signed_git_commit'."
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512,
+          "description": "Proof locator (e.g., 'https://example.com/.well-known/sal.txt' or commit URL/SHA)."
+        }
+      }
+    },
+    "manifest_signer": {
+      "type": "object",
+      "description": "Cryptographic identity of the creator signing an event (identical to signer in manifest-v0.1.schema.json).",
+      "additionalProperties": false,
+      "required": [
+        "key_algorithm",
+        "public_key"
+      ],
+      "properties": {
+        "key_algorithm": {
+          "type": "string",
+          "const": "ed25519",
+          "description": "Digital signature algorithm. SAL v0.1 uses Ed25519 exclusively."
+        },
+        "public_key": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128,
+          "description": "Creator's Ed25519 public key encoded as base64url or hex (with optional 'ed25519:' prefix)."
+        },
+        "identity_proofs": {
+          "type": "array",
+          "description": "Optional verifiable proofs binding the public key to a domain or Git identity.",
+          "items": {
+            "$ref": "#/$defs/identity_proof"
+          }
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 256,
+          "description": "Detached Ed25519 signature (base64url or hex) computed over the RFC 8785 (JCS) canonicalization of the payload excluding this signature field."
+        }
+      }
+    },
+    "metadata_update_event": {
+      "title": "SAL METADATA_UPDATE Event (v0.1.2)",
+      "description": "Append-only metadata overlay for an existing SUBMISSION leaf. Permits updating only mutable public project fields and/or identity proofs; modifying claims, taxonomy, technical, artifact_proof, or domain_profile is strictly forbidden.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spec_version",
+        "event_type",
+        "target_leaf_index",
+        "signer"
+      ],
+      "anyOf": [
+        {
+          "required": [
+            "updated_project"
+          ]
+        },
+        {
+          "required": [
+            "updated_identity_proofs"
+          ]
+        }
+      ],
+      "properties": {
+        "spec_version": {
+          "type": "string",
+          "enum": [
+            "0.1",
+            "0.1.1",
+            "0.1.2"
+          ],
+          "description": "SAL specification version."
+        },
+        "event_type": {
+          "type": "string",
+          "const": "METADATA_UPDATE",
+          "description": "Event discriminator for append-only metadata updates."
+        },
+        "target_leaf_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Merkle log leaf index of the original SUBMISSION event being updated. Signer public_key MUST match the target SUBMISSION's signer public_key."
+        },
+        "updated_project": {
+          "type": "object",
+          "description": "Subset of mutable public project metadata fields to overlay onto the target SUBMISSION.",
+          "additionalProperties": false,
+          "minProperties": 1,
+          "properties": {
+            "version": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "Updated release or version string."
+            },
+            "homepage_url": {
+              "type": "string",
+              "format": "uri",
+              "description": "Updated primary public URL for the project."
+            },
+            "repository_url": {
+              "type": "string",
+              "format": "uri",
+              "description": "Updated public source repository URL."
+            },
+            "canonical_urls": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 20,
+              "uniqueItems": true,
+              "items": {
+                "type": "string",
+                "format": "uri"
+              },
+              "description": "Updated list of official public URLs for bidirectional source verification."
+            },
+            "license": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 64,
+              "description": "Updated SPDX license expression."
+            }
+          }
+        },
+        "updated_identity_proofs": {
+          "type": "array",
+          "minItems": 1,
+          "description": "Updated list of verifiable proofs binding the signer's public key to domains or Git commits.",
+          "items": {
+            "$ref": "#/$defs/identity_proof"
+          }
+        },
+        "signer": {
+          "$ref": "#/$defs/manifest_signer"
         }
       }
     }
