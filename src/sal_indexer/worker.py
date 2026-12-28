@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import signal
+import time
 from typing import Any
 
 from sal_indexer.alerts import ResendAlerter
@@ -14,6 +15,11 @@ from sal_indexer.db import Database
 from sal_indexer.embedder import BGEM3Embedder
 from sal_indexer.graph import LineageGraph
 from sal_indexer.judge import AIJudge
+from sal_indexer.metadata import (
+    extract_allowed_project_updates,
+    extract_signer_public_key,
+    merge_manifest_overlay,
+)
 from sal_indexer.tailer import LogEntry, TLogTailer
 
 logger = logging.getLogger(__name__)
@@ -69,8 +75,178 @@ class IndexerWorker:
                 entry.leaf_index,
                 updated is not None,
             )
+        elif entry.event_type == "METADATA_UPDATE":
+            await self._handle_metadata_update(entry)
         else:
             logger.warning("Ingested unknown event_type %r at leaf %d.", entry.event_type, entry.leaf_index)
+
+    async def _handle_metadata_update(self, entry: LogEntry) -> bool:
+        """Validate signer ownership, apply append-only overlay, and re-verify URLs."""
+        payload = entry.raw_json
+        target_leaf = payload.get("target_leaf_index")
+        if target_leaf is None:
+            logger.warning("METADATA_UPDATE leaf %d missing target_leaf_index; ignoring.", entry.leaf_index)
+            return False
+        target_leaf_index = int(target_leaf)
+
+        original = self.db.get_log_entry(target_leaf_index)
+        if original is None or original.get("event_type") != "SUBMISSION":
+            logger.warning(
+                "METADATA_UPDATE leaf %d targets non-existent or non-SUBMISSION leaf %d; ignoring.",
+                entry.leaf_index,
+                target_leaf_index,
+            )
+            return False
+
+        update_pubkey = extract_signer_public_key(payload)
+        original_pubkey = extract_signer_public_key(original.get("raw_json") or {})
+        if not update_pubkey or not original_pubkey or update_pubkey != original_pubkey:
+            logger.warning(
+                "METADATA_UPDATE leaf %d signer mismatch for target leaf %d; ignoring.",
+                entry.leaf_index,
+                target_leaf_index,
+            )
+            return False
+
+        updated_project = extract_allowed_project_updates(payload.get("updated_project"))
+        raw_proofs = payload.get("updated_identity_proofs")
+        updated_proofs = raw_proofs if isinstance(raw_proofs, list) and raw_proofs else None
+        if not updated_project and updated_proofs is None:
+            logger.warning(
+                "METADATA_UPDATE leaf %d contains no allowed updates for leaf %d; ignoring.",
+                entry.leaf_index,
+                target_leaf_index,
+            )
+            return False
+
+        self.db.upsert_metadata_overlay(
+            target_leaf_index=target_leaf_index,
+            latest_update_leaf_index=entry.leaf_index,
+            updated_project=updated_project,
+            updated_identity_proofs=updated_proofs,
+        )
+        logger.info(
+            "Applied METADATA_UPDATE leaf %d onto SUBMISSION leaf %d.",
+            entry.leaf_index,
+            target_leaf_index,
+        )
+
+        # Re-verify URLs using effective overlaid manifest
+        if self.settings.backlink_enabled:
+            overlay = self.db.get_metadata_overlay(target_leaf_index)
+            effective_manifest = merge_manifest_overlay(
+                original.get("raw_json") or {},
+                updated_project=(overlay or {}).get("updated_project") or updated_project,
+                updated_identity_proofs=(overlay or {}).get("updated_identity_proofs") or updated_proofs,
+            )
+            await self._verify_backlinks_for_leaf(target_leaf_index, effective_manifest)
+        return True
+
+    async def _judge_submission(
+        self,
+        leaf_index: int,
+        manifest: dict[str, Any],
+        embedding: list[float],
+    ) -> None:
+        prior_art = self.db.search_similar_prior(
+            query_embedding=embedding,
+            current_leaf_index=leaf_index,
+            limit=self.settings.judge_top_k,
+        )
+        verdict = await self.judge.evaluate(
+            candidate_leaf_index=leaf_index,
+            candidate_manifest=manifest,
+            prior_art=prior_art,
+        )
+        if self.settings.judge_mode == "live" and verdict.model != "bge-m3-prefilter":
+            await self.judge.submit_live_verdict(verdict)
+            logger.info(
+                "Submitted signed live VERDICT for leaf %d -> %s (parent=%s).",
+                leaf_index,
+                verdict.relationship,
+                verdict.parent_leaf_index,
+            )
+        else:
+            self.db.upsert_lineage_edge(
+                child_leaf_index=verdict.target_leaf_index,
+                parent_leaf_index=verdict.parent_leaf_index,
+                relationship=verdict.relationship,
+                confidence=verdict.confidence,
+                rationale=verdict.rationale,
+                rubric_version=verdict.rubric_version,
+                verdict_leaf_index=None,
+            )
+            logger.info(
+                "Stored %s VERDICT for leaf %d -> %s (parent=%s, model=%s).",
+                "prefilter" if verdict.model == "bge-m3-prefilter" else "dry-run",
+                leaf_index,
+                verdict.relationship,
+                verdict.parent_leaf_index,
+                verdict.model,
+            )
+
+    async def _verify_backlinks_for_leaf(self, leaf_index: int, manifest: dict[str, Any]) -> None:
+        results = await self.backlink_verifier.verify_manifest(leaf_index, manifest)
+        for res in results:
+            self.db.upsert_verified_url(
+                leaf_index=res.leaf_index,
+                url=res.url,
+                is_verified=res.is_verified,
+                verification_method=res.verification_method,
+            )
+
+    async def backfill_missing(self, limit: int = 50) -> dict[str, int]:
+        """Self-heal any SUBMISSION leaves missing verified_urls or lineage_edges."""
+        backfilled_urls = 0
+        backfilled_verdicts = 0
+
+        if self.settings.backlink_enabled:
+            missing_url_rows = self.db.get_submissions_missing_verified_urls(limit=limit)
+            for row in missing_url_rows:
+                leaf_idx = int(row["leaf_index"])
+                effective = merge_manifest_overlay(
+                    row.get("raw_json") or {},
+                    updated_project=row.get("updated_project"),
+                    updated_identity_proofs=row.get("updated_identity_proofs"),
+                )
+                try:
+                    await self._verify_backlinks_for_leaf(leaf_idx, effective)
+                    backfilled_urls += 1
+                except Exception:
+                    logger.exception("Backfill backlink verification failed for leaf %d.", leaf_idx)
+
+        if self.settings.judge_enabled:
+            missing_verdict_rows = self.db.get_submissions_missing_verdicts(limit=limit)
+            for row in missing_verdict_rows:
+                leaf_idx = int(row["leaf_index"])
+                manifest = row.get("raw_json") or {}
+                try:
+                    emb_text = row.get("embedding_text")
+                    if isinstance(emb_text, str) and emb_text.startswith("[") and emb_text.endswith("]"):
+                        embedding = [float(x) for x in emb_text[1:-1].split(",") if x.strip()]
+                    else:
+                        embedding, indexed_text, domain_profile = await asyncio.to_thread(
+                            self.embedder.embed_manifest,
+                            manifest,
+                        )
+                        self.db.upsert_embedding(
+                            leaf_index=leaf_idx,
+                            embedding=embedding,
+                            indexed_text=indexed_text,
+                            domain_profile=domain_profile,
+                        )
+                    await self._judge_submission(leaf_idx, manifest, embedding)
+                    backfilled_verdicts += 1
+                except Exception:
+                    logger.exception("Backfill judging failed for leaf %d.", leaf_idx)
+
+        if backfilled_urls or backfilled_verdicts:
+            logger.info(
+                "Backfill completed (verified_urls=%d, verdicts=%d).",
+                backfilled_urls,
+                backfilled_verdicts,
+            )
+        return {"verified_urls": backfilled_urls, "verdicts": backfilled_verdicts}
 
     async def _handle_submission(self, entry: LogEntry) -> None:
         # 1. Embed descriptive claims with BGE-M3
@@ -92,57 +268,14 @@ class IndexerWorker:
         # 2. Run async AI Judge against top-K prior entries (leaf_index < current)
         if self.settings.judge_enabled and embedding is not None:
             try:
-                prior_art = self.db.search_similar_prior(
-                    query_embedding=embedding,
-                    current_leaf_index=entry.leaf_index,
-                    limit=self.settings.judge_top_k,
-                )
-                verdict = await self.judge.evaluate(
-                    candidate_leaf_index=entry.leaf_index,
-                    candidate_manifest=entry.raw_json,
-                    prior_art=prior_art,
-                )
-                if self.settings.judge_mode == "live":
-                    await self.judge.submit_live_verdict(verdict)
-                    logger.info(
-                        "Submitted signed live VERDICT for leaf %d -> %s (parent=%s).",
-                        entry.leaf_index,
-                        verdict.relationship,
-                        verdict.parent_leaf_index,
-                    )
-                else:
-                    self.db.upsert_lineage_edge(
-                        child_leaf_index=verdict.target_leaf_index,
-                        parent_leaf_index=verdict.parent_leaf_index,
-                        relationship=verdict.relationship,
-                        confidence=verdict.confidence,
-                        rationale=verdict.rationale,
-                        rubric_version=verdict.rubric_version,
-                        verdict_leaf_index=None,
-                    )
-                    logger.info(
-                        "Stored dry-run VERDICT for leaf %d -> %s (parent=%s).",
-                        entry.leaf_index,
-                        verdict.relationship,
-                        verdict.parent_leaf_index,
-                    )
+                await self._judge_submission(entry.leaf_index, entry.raw_json, embedding)
             except Exception:
                 logger.exception("AI Judge failed for SUBMISSION leaf %d.", entry.leaf_index)
 
         # 3. Verify canonical URLs / backlinks
         if self.settings.backlink_enabled:
             try:
-                results = await self.backlink_verifier.verify_manifest(
-                    entry.leaf_index,
-                    entry.raw_json,
-                )
-                for res in results:
-                    self.db.upsert_verified_url(
-                        leaf_index=res.leaf_index,
-                        url=res.url,
-                        is_verified=res.is_verified,
-                        verification_method=res.verification_method,
-                    )
+                await self._verify_backlinks_for_leaf(entry.leaf_index, entry.raw_json)
             except Exception:
                 logger.exception("Backlink verification failed for leaf %d.", entry.leaf_index)
 
@@ -193,11 +326,16 @@ class IndexerWorker:
         consecutive_failures = 0
         base_interval = self.settings.poll_interval_seconds
         max_backoff = self.settings.worker_max_backoff_seconds
+        last_backfill_at = 0.0
 
         while not event.is_set():
             delay = base_interval
             try:
                 await self.sync_once()
+                now = time.monotonic()
+                if (now - last_backfill_at) >= self.settings.worker_backfill_interval_seconds or last_backfill_at == 0.0:
+                    await self.backfill_missing()
+                    last_backfill_at = now
                 if consecutive_failures > 0:
                     logger.info(
                         "Worker sync recovered after %d consecutive failure(s).",
@@ -252,6 +390,9 @@ def build_worker(settings: Settings | None = None) -> tuple[Database, IndexerWor
         private_key_b64=cfg.judge_private_key_b64,
         log_url=cfg.log_url,
         timeout=cfg.judge_timeout_seconds,
+        reasoning_effort=cfg.judge_reasoning_effort,
+        min_similarity=cfg.judge_min_similarity,
+        max_retries=cfg.judge_max_retries,
     )
     backlink_verifier = BacklinkVerifier(
         public_entry_base_url=cfg.public_entry_base_url,

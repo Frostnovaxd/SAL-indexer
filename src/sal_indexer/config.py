@@ -85,6 +85,22 @@ class Settings(BaseSettings):
         default="gpt-4o-mini",
         description="Model name passed to the judge LLM endpoint.",
     )
+    judge_reasoning_effort: str = Field(
+        default="",
+        description="Optional reasoning_effort passed to OpenAI-compatible endpoints (e.g., minimal, low, medium, high).",
+    )
+    judge_min_similarity: float = Field(
+        default=0.55,
+        ge=0.0,
+        le=1.0,
+        description="Minimum top BGE-M3 cosine similarity required before invoking the external LLM judge.",
+    )
+    judge_max_retries: int = Field(
+        default=3,
+        ge=0,
+        le=10,
+        description="Maximum retries with exponential backoff on HTTP 429 or 5xx responses from the judge LLM.",
+    )
     judge_top_k: int = Field(
         default=5,
         ge=1,
@@ -138,6 +154,11 @@ class Settings(BaseSettings):
         default=300.0,
         ge=5.0,
         description="Maximum exponential backoff delay in seconds after repeated worker errors.",
+    )
+    worker_backfill_interval_seconds: float = Field(
+        default=300.0,
+        ge=10.0,
+        description="Seconds between periodic worker backfill passes for missing verdicts/verified URLs.",
     )
     worker_alert_failure_threshold: int = Field(
         default=3,

@@ -10,7 +10,9 @@ from typing import Any
 import httpx
 
 TILE_WIDTH = 256
-KNOWN_EVENT_TYPES = frozenset({"SUBMISSION", "VERDICT", "DISPUTE", "DISPUTE_RESOLUTION"})
+KNOWN_EVENT_TYPES = frozenset(
+    {"SUBMISSION", "VERDICT", "DISPUTE", "DISPUTE_RESOLUTION", "METADATA_UPDATE"}
+)
 
 
 @dataclass(frozen=True)

@@ -57,17 +57,86 @@ SELECT
     e.event_type,
     e.raw_json,
     e.ingested_at,
+    COALESCE(
+        idx.domain_profile,
+        e.raw_json->'domain_profile'->>'profile_type',
+        e.raw_json->'domain_profile'->>'type'
+    ) AS domain_profile,
     le.parent_leaf_index,
     le.relationship,
     le.confidence,
     le.rationale,
     le.rubric_version,
     le.verdict_leaf_index,
+    mo.latest_update_leaf_index AS metadata_update_leaf_index,
+    mo.updated_project,
+    mo.updated_identity_proofs,
     (
         SELECT COUNT(*)::BIGINT
         FROM lineage_edges c
         WHERE c.parent_leaf_index = e.leaf_index
     ) AS children_count
 FROM log_entries e
+LEFT JOIN index_v1_bge_m3 idx ON idx.leaf_index = e.leaf_index
 LEFT JOIN lineage_edges le ON le.child_leaf_index = e.leaf_index
+LEFT JOIN metadata_overlays mo ON mo.target_leaf_index = e.leaf_index
 WHERE e.leaf_index = %(leaf_index)s;
+
+-- name: upsert_metadata_overlay
+INSERT INTO metadata_overlays (
+    target_leaf_index,
+    latest_update_leaf_index,
+    updated_project,
+    updated_identity_proofs,
+    applied_at
+)
+VALUES (
+    %(target_leaf_index)s,
+    %(latest_update_leaf_index)s,
+    %(updated_project)s::jsonb,
+    %(updated_identity_proofs)s::jsonb,
+    NOW()
+)
+ON CONFLICT (target_leaf_index) DO UPDATE
+SET latest_update_leaf_index = GREATEST(metadata_overlays.latest_update_leaf_index, EXCLUDED.latest_update_leaf_index),
+    updated_project = metadata_overlays.updated_project || EXCLUDED.updated_project,
+    updated_identity_proofs = COALESCE(EXCLUDED.updated_identity_proofs, metadata_overlays.updated_identity_proofs),
+    applied_at = NOW();
+
+-- name: get_metadata_overlay
+SELECT target_leaf_index, latest_update_leaf_index, updated_project, updated_identity_proofs, applied_at
+FROM metadata_overlays
+WHERE target_leaf_index = %(target_leaf_index)s;
+
+-- name: get_submissions_missing_verified_urls
+SELECT
+    e.leaf_index,
+    e.raw_json,
+    mo.updated_project,
+    mo.updated_identity_proofs
+FROM log_entries e
+LEFT JOIN metadata_overlays mo ON mo.target_leaf_index = e.leaf_index
+WHERE e.event_type = 'SUBMISSION'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM verified_urls vu
+      WHERE vu.leaf_index = e.leaf_index
+  )
+ORDER BY e.leaf_index ASC
+LIMIT %(limit)s;
+
+-- name: get_submissions_missing_verdicts
+SELECT
+    e.leaf_index,
+    e.raw_json,
+    idx.embedding::text AS embedding_text
+FROM log_entries e
+LEFT JOIN index_v1_bge_m3 idx ON idx.leaf_index = e.leaf_index
+WHERE e.event_type = 'SUBMISSION'
+  AND NOT EXISTS (
+      SELECT 1
+      FROM lineage_edges le
+      WHERE le.child_leaf_index = e.leaf_index
+  )
+ORDER BY e.leaf_index ASC
+LIMIT %(limit)s;

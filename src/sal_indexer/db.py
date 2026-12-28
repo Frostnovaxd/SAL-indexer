@@ -329,3 +329,57 @@ class Database:
                 cur.execute(self.queries.get("get_lineage_descendants"), {"leaf_index": leaf_index})
                 rows = cur.fetchall()
         return [dict(r) for r in rows]
+
+    def upsert_metadata_overlay(
+        self,
+        target_leaf_index: int,
+        latest_update_leaf_index: int,
+        updated_project: dict[str, Any],
+        updated_identity_proofs: list[dict[str, Any]] | None = None,
+    ) -> None:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self.queries.get("upsert_metadata_overlay"),
+                    {
+                        "target_leaf_index": target_leaf_index,
+                        "latest_update_leaf_index": latest_update_leaf_index,
+                        "updated_project": json.dumps(updated_project or {}),
+                        "updated_identity_proofs": (
+                            json.dumps(updated_identity_proofs)
+                            if updated_identity_proofs is not None
+                            else None
+                        ),
+                    },
+                )
+            conn.commit()
+
+    def get_metadata_overlay(self, target_leaf_index: int) -> dict[str, Any] | None:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self.queries.get("get_metadata_overlay"),
+                    {"target_leaf_index": target_leaf_index},
+                )
+                row = cur.fetchone()
+        return dict(row) if row else None
+
+    def get_submissions_missing_verified_urls(self, limit: int = 100) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self.queries.get("get_submissions_missing_verified_urls"),
+                    {"limit": limit},
+                )
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]
+
+    def get_submissions_missing_verdicts(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.connection() as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    self.queries.get("get_submissions_missing_verdicts"),
+                    {"limit": limit},
+                )
+                rows = cur.fetchall()
+        return [dict(r) for r in rows]

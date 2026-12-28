@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
 import re
 from dataclasses import dataclass
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
@@ -37,9 +37,19 @@ class JudgeVerdict:
     matched_candidates: tuple[dict[str, Any], ...] = ()
 
 
+def normalize_chat_completions_url(api_url: str) -> str:
+    """Normalize a base OpenAI-compatible URL or full endpoint to end in /chat/completions."""
+    cleaned = api_url.strip().rstrip("/")
+    if not cleaned:
+        return cleaned
+    if cleaned.endswith("/chat/completions"):
+        return cleaned
+    return f"{cleaned}/chat/completions"
+
+
 def _strip_json_fences(content: str) -> str:
     text = content.strip()
-    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, flags=re.DOTALL)
+    fence_match = re.match(r"^```(?:json)?\s*(.*?)\s*```$", text, flags=re.DOTALL | re.IGNORECASE)
     if fence_match:
         return fence_match.group(1).strip()
     return text
@@ -88,9 +98,13 @@ class AIJudge:
         private_key_b64: str = "",
         log_url: str = "",
         timeout: float = 60.0,
+        reasoning_effort: str = "",
+        min_similarity: float = 0.55,
+        max_retries: int = 3,
+        retry_base_delay: float = 1.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        self.api_url = api_url
+        self.api_url = normalize_chat_completions_url(api_url)
         self.api_key = api_key
         self.model = model
         self.rubric_path = rubric_path
@@ -101,6 +115,10 @@ class AIJudge:
         self.private_key_b64 = private_key_b64
         self.log_url = log_url.rstrip("/")
         self.timeout = timeout
+        self.reasoning_effort = reasoning_effort.strip()
+        self.min_similarity = float(min_similarity)
+        self.max_retries = max(0, int(max_retries))
+        self.retry_base_delay = max(0.0, float(retry_base_delay))
         self._external_client = client
         self._rubric_text: str | None = None
 
@@ -190,7 +208,7 @@ class AIJudge:
         candidate_manifest: dict[str, Any],
         prior_art: list[dict[str, Any]],
     ) -> JudgeVerdict:
-        """Evaluate a candidate submission. Short-circuits to ROOT when there is no prior art."""
+        """Evaluate a candidate submission, pre-filtering via BGE-M3 similarity before calling the LLM."""
         valid_prior = [p for p in prior_art if int(p["leaf_index"]) < candidate_leaf_index]
         if not valid_prior:
             return JudgeVerdict(
@@ -201,9 +219,34 @@ class AIJudge:
                 rationale="No prior-art submissions exist in the ledger before this entry.",
                 rubric_version=self.rubric_version,
                 judge_id=self.judge_id,
-                model=self.model,
+                model="bge-m3-prefilter",
                 embedding_model=self.embedding_model,
                 matched_candidates=(),
+            )
+
+        matched = tuple(
+            {
+                "leaf_index": int(p["leaf_index"]),
+                "similarity_score": max(0.0, min(1.0, round(float(p.get("similarity", 0.0)), 6))),
+            }
+            for p in valid_prior
+        )
+        top_similarity = max(float(p.get("similarity", 0.0)) for p in valid_prior)
+        if top_similarity < self.min_similarity:
+            return JudgeVerdict(
+                target_leaf_index=candidate_leaf_index,
+                parent_leaf_index=None,
+                relationship="ROOT",
+                confidence=0.95,
+                rationale=(
+                    f"No prior-art candidates exceeded the BGE-M3 similarity threshold "
+                    f"(top cosine similarity {top_similarity:.4f} < {self.min_similarity:.2f})."
+                ),
+                rubric_version=self.rubric_version,
+                judge_id=self.judge_id,
+                model="bge-m3-prefilter",
+                embedding_model=self.embedding_model,
+                matched_candidates=matched,
             )
 
         rubric_text = self.load_rubric()
@@ -213,35 +256,75 @@ class AIJudge:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        request_body = {
+        request_body: dict[str, Any] = {
             "model": self.model,
             "temperature": 0.0,
+            "response_format": {"type": "json_object"},
             "messages": [
                 {"role": "system", "content": rubric_text},
                 {"role": "user", "content": user_prompt},
             ],
         }
+        if self.reasoning_effort:
+            request_body["reasoning_effort"] = self.reasoning_effort
 
-        async with self._client_context() as client:
-            resp = await client.post(self.api_url, headers=headers, json=request_body)
-            resp.raise_for_status()
-            payload = resp.json()
+        payload = await self._post_chat_completions(
+            candidate_leaf_index=candidate_leaf_index,
+            headers=headers,
+            request_body=request_body,
+        )
 
         content = payload["choices"][0]["message"]["content"]
         allowed_ids = {int(p["leaf_index"]) for p in valid_prior}
-        matched = tuple(
-            {
-                "leaf_index": int(p["leaf_index"]),
-                "similarity_score": max(0.0, min(1.0, round(float(p.get("similarity", 0.0)), 6))),
-            }
-            for p in valid_prior
-        )
         return self.parse_verdict_json(
             content,
             candidate_leaf_index,
             allowed_ids,
             matched_candidates=matched,
         )
+
+    async def _post_chat_completions(
+        self,
+        candidate_leaf_index: int,
+        headers: dict[str, str],
+        request_body: dict[str, Any],
+    ) -> dict[str, Any]:
+        """POST to the OpenAI-compatible endpoint with retry/backoff on 429 and 5xx."""
+        async with self._client_context() as client:
+            for attempt in range(self.max_retries + 1):
+                resp = await client.post(self.api_url, headers=headers, json=request_body)
+                if 200 <= resp.status_code < 300:
+                    return resp.json()
+
+                body_preview = (resp.text or "")[:500]
+                retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
+                if retryable and attempt < self.max_retries:
+                    delay = self.retry_base_delay * (2**attempt)
+                    retry_after = resp.headers.get("Retry-After")
+                    if retry_after and retry_after.isdigit():
+                        delay = max(delay, min(float(retry_after), 60.0))
+                    logger.warning(
+                        "Judge LLM HTTP %d for leaf %d (attempt %d/%d); retrying in %.2fs. Body: %s",
+                        resp.status_code,
+                        candidate_leaf_index,
+                        attempt + 1,
+                        self.max_retries + 1,
+                        delay,
+                        body_preview,
+                    )
+                    if delay > 0:
+                        await asyncio.sleep(delay)
+                    continue
+
+                logger.error(
+                    "Judge LLM HTTP %d for leaf %d (non-retryable or retries exhausted). Body: %s",
+                    resp.status_code,
+                    candidate_leaf_index,
+                    body_preview,
+                )
+                resp.raise_for_status()
+
+        raise RuntimeError(f"Judge LLM request failed unexpectedly for leaf {candidate_leaf_index}")
 
     def build_verdict_event(self, verdict: JudgeVerdict) -> dict[str, Any]:
         """Convert a JudgeVerdict into a SAL events-v0.1.schema.json compliant VERDICT event."""

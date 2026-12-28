@@ -1,0 +1,596 @@
+"""Tests for Gemini judge compat, similarity pre-filter, domain_profile fallback, METADATA_UPDATE, and backfills."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Sequence
+
+import httpx
+import pytest
+import respx
+from fastapi.testclient import TestClient
+
+from sal_indexer.api import create_app
+from sal_indexer.backlink import BacklinkVerifier, extract_project_urls
+from sal_indexer.config import Settings
+from sal_indexer.embedder import BGEM3Embedder
+from sal_indexer.graph import InMemoryLineageStore
+from sal_indexer.judge import AIJudge, normalize_chat_completions_url
+from sal_indexer.metadata import merge_manifest_overlay, resolve_domain_profile
+from sal_indexer.tailer import LogEntry, TLogTailer
+from sal_indexer.worker import IndexerWorker
+
+
+@pytest.mark.parametrize(
+    ("raw_url", "expected"),
+    [
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
+            "https://api.openai.com/v1",
+            "https://api.openai.com/v1/chat/completions",
+        ),
+        (
+            "https://api.openai.com/v1/chat/completions",
+            "https://api.openai.com/v1/chat/completions",
+        ),
+    ],
+)
+def test_normalize_chat_completions_url(raw_url: str, expected: str) -> None:
+    assert normalize_chat_completions_url(raw_url) == expected
+
+
+@pytest.mark.asyncio
+async def test_judge_reasoning_effort_and_429_retry_with_fence_stripping(tmp_path: Path) -> None:
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON only.", encoding="utf-8")
+
+    base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+    expected_url = f"{base_url}/chat/completions"
+
+    fenced_json = (
+        "```json\n"
+        + json.dumps(
+            {
+                "classification": "EVOLUTION",
+                "parent_leaf_index": 0,
+                "confidence": 0.89,
+                "rationale": "Extends leaf 0 with new distributed verification claims.",
+            }
+        )
+        + "\n```"
+    )
+
+    with respx.mock() as router:
+        route = router.post(expected_url).mock(
+            side_effect=[
+                httpx.Response(429, text="Rate limit exceeded"),
+                httpx.Response(503, text="Backend temporarily unavailable"),
+                httpx.Response(
+                    200,
+                    json={"choices": [{"message": {"content": fenced_json}}]},
+                ),
+            ]
+        )
+
+        async with httpx.AsyncClient() as client:
+            judge = AIJudge(
+                api_url=base_url,
+                api_key="gem-key",
+                model="gemini-3.5-flash-lite",
+                rubric_path=rubric,
+                reasoning_effort="low",
+                min_similarity=0.55,
+                max_retries=3,
+                retry_base_delay=0.0,
+                client=client,
+            )
+            verdict = await judge.evaluate(
+                candidate_leaf_index=2,
+                candidate_manifest={"claims": {"problem_statement": "Distributed ledger"}},
+                prior_art=[{"leaf_index": 0, "similarity": 0.82, "indexed_text": "Ledger"}],
+            )
+
+    assert route.call_count == 3
+    sent_body = json.loads(route.calls[0].request.content.decode("utf-8"))
+    assert sent_body["reasoning_effort"] == "low"
+    assert sent_body["response_format"] == {"type": "json_object"}
+    assert verdict.relationship == "EVOLUTION"
+    assert verdict.parent_leaf_index == 0
+    assert verdict.model == "gemini-3.5-flash-lite"
+
+
+@pytest.mark.asyncio
+async def test_judge_omits_reasoning_effort_when_unset(tmp_path: Path) -> None:
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON only.", encoding="utf-8")
+    url = "https://api.openai.com/v1/chat/completions"
+
+    with respx.mock() as router:
+        route = router.post(url).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": json.dumps(
+                                    {
+                                        "classification": "ROOT",
+                                        "parent_leaf_index": None,
+                                        "confidence": 0.9,
+                                        "rationale": "Distinct functional claims.",
+                                    }
+                                )
+                            }
+                        }
+                    ]
+                },
+            )
+        )
+        async with httpx.AsyncClient() as client:
+            judge = AIJudge(
+                api_url=url,
+                api_key="k",
+                model="gpt-4o-mini",
+                rubric_path=rubric,
+                reasoning_effort="",
+                min_similarity=0.55,
+                client=client,
+            )
+            verdict = await judge.evaluate(
+                candidate_leaf_index=1,
+                candidate_manifest={"claims": {"problem_statement": "Something"}},
+                prior_art=[{"leaf_index": 0, "similarity": 0.75, "indexed_text": "Other"}],
+            )
+
+    assert verdict.relationship == "ROOT"
+    sent_body = json.loads(route.calls[0].request.content.decode("utf-8"))
+    assert "reasoning_effort" not in sent_body
+    assert sent_body["response_format"] == {"type": "json_object"}
+
+
+@pytest.mark.asyncio
+async def test_similarity_prefilter_bypasses_llm(tmp_path: Path) -> None:
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON only.", encoding="utf-8")
+    url = "https://api.openai.com/v1/chat/completions"
+
+    with respx.mock(assert_all_called=False) as router:
+        route = router.post(url).mock(return_value=httpx.Response(500, text="Should never be called"))
+        async with httpx.AsyncClient() as client:
+            judge = AIJudge(
+                api_url=url,
+                api_key="k",
+                model="gemini-3.5-flash-lite",
+                rubric_path=rubric,
+                min_similarity=0.55,
+                client=client,
+            )
+            verdict = await judge.evaluate(
+                candidate_leaf_index=3,
+                candidate_manifest={"claims": {"problem_statement": "Completely unrelated domain"}},
+                prior_art=[{"leaf_index": 0, "similarity": 0.41, "indexed_text": "Other software"}],
+            )
+
+    assert route.call_count == 0
+    assert verdict.relationship == "ROOT"
+    assert verdict.parent_leaf_index is None
+    assert verdict.model == "bge-m3-prefilter"
+    assert "0.4100 < 0.55" in verdict.rationale
+
+
+def test_domain_profile_fallback_and_multi_field_url_extraction() -> None:
+    v01_manifest = {
+        "domain_profile": {"profile_type": "general_software"},
+        "project": {
+            "name": "SAL",
+            "homepage_url": "https://sal.arflabs.dev",
+            "repository_url": "https://github.com/Frostnovaxd/SAL-spec",
+            "canonical_urls": [
+                "https://sal.arflabs.dev",
+                "https://docs.sal.arflabs.dev",
+            ],
+            "url": "https://legacy.sal.arflabs.dev",
+        },
+    }
+    assert resolve_domain_profile(v01_manifest, None) == "general_software"
+    assert resolve_domain_profile({"domain_profile": {"type": "game"}}, None) == "game"
+
+    urls = extract_project_urls(v01_manifest)
+    assert urls == [
+        "https://sal.arflabs.dev",
+        "https://docs.sal.arflabs.dev",
+        "https://github.com/Frostnovaxd/SAL-spec",
+        "https://legacy.sal.arflabs.dev",
+    ]
+
+
+class _OverlayTestDB(InMemoryLineageStore):
+    """In-memory DB supporting log_entries, embeddings, verified_urls, overlays, and backfills."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.event_types: dict[int, str] = {}
+        self.embeddings: dict[int, tuple[list[float], str, str | None]] = {}
+        self.verified_urls: dict[int, list[dict[str, Any]]] = {}
+        self.overlays: dict[int, dict[str, Any]] = {}
+
+    def insert_log_entry(self, leaf_index: int, event_type: str, raw_json: dict[str, Any]) -> bool:
+        if leaf_index in self.entries:
+            return False
+        self.entries[leaf_index] = dict(raw_json)
+        self.event_types[leaf_index] = event_type
+        return True
+
+    def get_log_entry(self, leaf_index: int) -> dict[str, Any] | None:
+        if leaf_index not in self.entries:
+            return None
+        return {
+            "leaf_index": leaf_index,
+            "event_type": self.event_types[leaf_index],
+            "raw_json": self.entries[leaf_index],
+            "ingested_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+        }
+
+    def upsert_embedding(
+        self,
+        leaf_index: int,
+        embedding: Sequence[float],
+        indexed_text: str,
+        domain_profile: str | None,
+    ) -> None:
+        self.embeddings[leaf_index] = (list(embedding), indexed_text, domain_profile)
+
+    def search_similar_prior(
+        self,
+        query_embedding: Sequence[float],
+        current_leaf_index: int,
+        limit: int = 5,
+    ) -> list[dict[str, Any]]:
+        rows = []
+        for idx, (vec, txt, dom) in self.embeddings.items():
+            if idx < current_leaf_index and self.event_types.get(idx) == "SUBMISSION":
+                sim = sum(a * b for a, b in zip(query_embedding, vec))
+                rows.append(
+                    {
+                        "leaf_index": idx,
+                        "raw_json": self.entries[idx],
+                        "indexed_text": txt,
+                        "domain_profile": dom,
+                        "similarity": sim,
+                    }
+                )
+        rows.sort(key=lambda r: r["similarity"], reverse=True)
+        return rows[:limit]
+
+    def search_semantic(
+        self,
+        query_embedding: Sequence[float],
+        domain: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        rows = []
+        for idx, (vec, txt, dom) in self.embeddings.items():
+            eff_dom = resolve_domain_profile(self.entries[idx], dom)
+            if domain is not None and eff_dom != domain:
+                continue
+            sim = sum(a * b for a, b in zip(query_embedding, vec))
+            edge = self.edges.get(idx)
+            ov = self.overlays.get(idx) or {}
+            rows.append(
+                {
+                    "leaf_index": idx,
+                    "event_type": self.event_types.get(idx, "SUBMISSION"),
+                    "raw_json": self.entries[idx],
+                    "indexed_text": txt,
+                    "domain_profile": dom,  # deliberately pass stored (possibly None) to test fallback
+                    "similarity": sim,
+                    "parent_leaf_index": edge.parent_leaf_index if edge else None,
+                    "relationship": edge.relationship if edge else None,
+                    "confidence": edge.confidence if edge else None,
+                    "rubric_version": edge.rubric_version if edge else None,
+                    "metadata_update_leaf_index": ov.get("latest_update_leaf_index"),
+                    "updated_project": ov.get("updated_project"),
+                    "updated_identity_proofs": ov.get("updated_identity_proofs"),
+                    "children_count": self.children_count(idx),
+                }
+            )
+        rows.sort(key=lambda r: r["similarity"], reverse=True)
+        return rows[:limit]
+
+    def upsert_verified_url(
+        self,
+        leaf_index: int,
+        url: str,
+        is_verified: bool,
+        verification_method: str | None,
+    ) -> None:
+        existing = [u for u in self.verified_urls.get(leaf_index, []) if u["url"] != url]
+        existing.append(
+            {
+                "leaf_index": leaf_index,
+                "url": url,
+                "is_verified": is_verified,
+                "verification_method": verification_method,
+                "last_checked_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            }
+        )
+        self.verified_urls[leaf_index] = existing
+
+    def get_verified_urls_for_leaf(self, leaf_index: int) -> list[dict[str, Any]]:
+        return list(self.verified_urls.get(leaf_index, []))
+
+    def get_verified_urls_for_leaves(self, leaf_indices: Sequence[int]) -> dict[int, list[dict[str, Any]]]:
+        return {idx: list(self.verified_urls.get(idx, [])) for idx in leaf_indices}
+
+    def upsert_metadata_overlay(
+        self,
+        target_leaf_index: int,
+        latest_update_leaf_index: int,
+        updated_project: dict[str, Any],
+        updated_identity_proofs: list[dict[str, Any]] | None = None,
+    ) -> None:
+        prev = self.overlays.get(target_leaf_index)
+        merged_proj = dict(prev["updated_project"]) if prev else {}
+        merged_proj.update(updated_project)
+        self.overlays[target_leaf_index] = {
+            "target_leaf_index": target_leaf_index,
+            "latest_update_leaf_index": max(
+                latest_update_leaf_index,
+                prev["latest_update_leaf_index"] if prev else -1,
+            ),
+            "updated_project": merged_proj,
+            "updated_identity_proofs": (
+                updated_identity_proofs
+                if updated_identity_proofs is not None
+                else (prev["updated_identity_proofs"] if prev else None)
+            ),
+        }
+
+    def get_metadata_overlay(self, target_leaf_index: int) -> dict[str, Any] | None:
+        return self.overlays.get(target_leaf_index)
+
+    def get_entry_detail(self, leaf_index: int) -> dict[str, Any] | None:
+        if leaf_index not in self.entries:
+            return None
+        edge = self.edges.get(leaf_index)
+        ov = self.overlays.get(leaf_index) or {}
+        return {
+            "leaf_index": leaf_index,
+            "event_type": self.event_types[leaf_index],
+            "raw_json": self.entries[leaf_index],
+            "ingested_at": datetime(2026, 1, 1, tzinfo=timezone.utc),
+            "domain_profile": None,  # test fallback
+            "parent_leaf_index": edge.parent_leaf_index if edge else None,
+            "relationship": edge.relationship if edge else None,
+            "confidence": edge.confidence if edge else None,
+            "rationale": edge.rationale if edge else None,
+            "rubric_version": edge.rubric_version if edge else None,
+            "verdict_leaf_index": edge.verdict_leaf_index if edge else None,
+            "metadata_update_leaf_index": ov.get("latest_update_leaf_index"),
+            "updated_project": ov.get("updated_project"),
+            "updated_identity_proofs": ov.get("updated_identity_proofs"),
+            "children_count": self.children_count(leaf_index),
+        }
+
+    def get_submissions_missing_verified_urls(self, limit: int = 100) -> list[dict[str, Any]]:
+        rows = []
+        for idx in sorted(self.entries):
+            if self.event_types[idx] == "SUBMISSION" and not self.verified_urls.get(idx):
+                ov = self.overlays.get(idx) or {}
+                rows.append(
+                    {
+                        "leaf_index": idx,
+                        "raw_json": self.entries[idx],
+                        "updated_project": ov.get("updated_project"),
+                        "updated_identity_proofs": ov.get("updated_identity_proofs"),
+                    }
+                )
+        return rows[:limit]
+
+    def get_submissions_missing_verdicts(self, limit: int = 50) -> list[dict[str, Any]]:
+        rows = []
+        for idx in sorted(self.entries):
+            if self.event_types[idx] == "SUBMISSION" and idx not in self.edges:
+                emb = self.embeddings.get(idx)
+                emb_text = "[" + ",".join(str(x) for x in emb[0]) + "]" if emb else None
+                rows.append(
+                    {
+                        "leaf_index": idx,
+                        "raw_json": self.entries[idx],
+                        "embedding_text": emb_text,
+                    }
+                )
+        return rows[:limit]
+
+
+@pytest.mark.asyncio
+async def test_metadata_update_signer_validation_overlay_and_api(tmp_path: Path) -> None:
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON.", encoding="utf-8")
+
+    db = _OverlayTestDB()
+    embedder = BGEM3Embedder(mock=True)
+    settings = Settings(embedding_mock=True, judge_mode="dry-run")
+
+    original_manifest = {
+        "spec_version": "0.1",
+        "event_type": "SUBMISSION",
+        "project": {
+            "name": "SAL",
+            "version": "0.1.0",
+            "license": "AGPL-3.0-or-later",
+            "homepage_url": "https://old.example.org",
+        },
+        "signer": {
+            "key_algorithm": "ed25519",
+            "public_key": "ed25519:VALIDKEY1234567890",
+        },
+        "claims": {
+            "target_user": "Developers",
+            "problem_statement": "Software provenance tracking",
+            "functional_claims": ["Append-only log"],
+        },
+        "domain_profile": {"profile_type": "general_software"},
+    }
+
+    with respx.mock(assert_all_called=False) as router:
+        router.get("https://old.example.org").mock(return_value=httpx.Response(200, text="no link"))
+        router.get("https://old.example.org/.well-known/sal.txt").mock(return_value=httpx.Response(404))
+        router.get("https://new.example.org").mock(
+            return_value=httpx.Response(200, text='<a href="https://sal.arflabs.dev/entry/0">SAL</a>')
+        )
+
+        async with httpx.AsyncClient() as client:
+            worker = IndexerWorker(
+                settings=settings,
+                db=db,  # type: ignore[arg-type]
+                tailer=TLogTailer(base_url="https://sal.arflabs.dev", client=client),
+                embedder=embedder,
+                judge=AIJudge(
+                    api_url="https://api.openai.com/v1",
+                    api_key="k",
+                    model="gpt-4o-mini",
+                    rubric_path=rubric,
+                    client=client,
+                ),
+                backlink_verifier=BacklinkVerifier(
+                    public_entry_base_url="https://sal.arflabs.dev/entry",
+                    client=client,
+                ),
+            )
+
+            # Ingest original SUBMISSION leaf 0
+            await worker.process_entry(LogEntry(leaf_index=0, event_type="SUBMISSION", raw_json=original_manifest))
+            assert db.entries[0]["project"]["homepage_url"] == "https://old.example.org"
+
+            # Mismatched signer METADATA_UPDATE leaf 1 MUST be ignored
+            bad_update = {
+                "spec_version": "0.1.2",
+                "event_type": "METADATA_UPDATE",
+                "target_leaf_index": 0,
+                "updated_project": {"homepage_url": "https://attacker.example.org"},
+                "signer": {"key_algorithm": "ed25519", "public_key": "ed25519:ATTACKERKEY999"},
+            }
+            await worker.process_entry(LogEntry(leaf_index=1, event_type="METADATA_UPDATE", raw_json=bad_update))
+            assert db.get_metadata_overlay(0) is None
+
+            # Matching signer (without 'ed25519:' prefix to test normalization!) MUST apply overlay
+            good_update = {
+                "spec_version": "0.1.2",
+                "event_type": "METADATA_UPDATE",
+                "target_leaf_index": 0,
+                "updated_project": {
+                    "version": "0.1.2",
+                    "canonical_urls": ["https://new.example.org"],
+                    "name": "ShouldBeIgnoredBecauseNotMutable",
+                },
+                "signer": {"key_algorithm": "ed25519", "public_key": "VALIDKEY1234567890"},
+            }
+            await worker.process_entry(LogEntry(leaf_index=2, event_type="METADATA_UPDATE", raw_json=good_update))
+
+    # Original raw_json in log_entries MUST remain immutable
+    assert db.entries[0]["project"]["version"] == "0.1.0"
+    assert "canonical_urls" not in db.entries[0]["project"]
+
+    # Overlay applied & backlink re-verified for new canonical URL
+    ov = db.get_metadata_overlay(0)
+    assert ov is not None
+    assert ov["latest_update_leaf_index"] == 2
+    assert "name" not in ov["updated_project"]
+    verified_by_url = {u["url"]: u for u in db.get_verified_urls_for_leaf(0)}
+    assert verified_by_url["https://new.example.org"]["is_verified"] is True
+    assert verified_by_url["https://new.example.org"]["verification_method"] == "backlink"
+
+    # FastAPI Read API returns merged effective metadata + metadata_update_leaf_index + domain_profile
+    app = create_app(db=db, embedder=embedder)
+    api_client = TestClient(app)
+
+    entry_resp = api_client.get("/v1/entry/0")
+    assert entry_resp.status_code == 200
+    entry_body = entry_resp.json()
+    assert entry_body["metadata_update_leaf_index"] == 2
+    assert entry_body["domain_profile"] == "general_software"
+    assert entry_body["manifest"]["project"]["version"] == "0.1.2"
+    assert entry_body["manifest"]["project"]["name"] == "SAL"
+    assert entry_body["manifest"]["project"]["canonical_urls"] == ["https://new.example.org"]
+
+    search_resp = api_client.get("/v1/search", params={"q": "Software provenance"})
+    assert search_resp.status_code == 200
+    hit = search_resp.json()["results"][0]
+    assert hit["domain_profile"] == "general_software"
+    assert hit["metadata_update_leaf_index"] == 2
+    assert hit["project"]["version"] == "0.1.2"
+
+
+@pytest.mark.asyncio
+async def test_worker_startup_backfill_self_heals_missing_verdicts_and_backlinks(tmp_path: Path) -> None:
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON.", encoding="utf-8")
+
+    db = _OverlayTestDB()
+    embedder = BGEM3Embedder(mock=True)
+    settings = Settings(embedding_mock=True, judge_mode="dry-run")
+
+    # Seed a historical SUBMISSION leaf 0 with NO verified_urls and NO lineage_edges
+    manifest = {
+        "spec_version": "0.1",
+        "event_type": "SUBMISSION",
+        "project": {
+            "name": "Genesis",
+            "homepage_url": "https://genesis.example.org",
+        },
+        "claims": {
+            "target_user": "Maintainers",
+            "problem_statement": "Original software provenance",
+            "functional_claims": ["Tamper-evident ledger"],
+        },
+        "domain_profile": {"profile_type": "general_software"},
+    }
+    db.insert_log_entry(0, "SUBMISSION", manifest)
+
+    with respx.mock() as router:
+        router.get("https://genesis.example.org").mock(
+            return_value=httpx.Response(200, text="sal-entry:0")
+        )
+
+        async with httpx.AsyncClient() as client:
+            worker = IndexerWorker(
+                settings=settings,
+                db=db,  # type: ignore[arg-type]
+                tailer=TLogTailer(base_url="https://sal.arflabs.dev", client=client),
+                embedder=embedder,
+                judge=AIJudge(
+                    api_url="https://api.openai.com/v1",
+                    api_key="k",
+                    model="gemini-3.5-flash-lite",
+                    rubric_path=rubric,
+                    client=client,
+                ),
+                backlink_verifier=BacklinkVerifier(
+                    public_entry_base_url="https://sal.arflabs.dev/entry",
+                    client=client,
+                ),
+            )
+            counts = await worker.backfill_missing()
+
+    assert counts == {"verified_urls": 1, "verdicts": 1}
+    assert 0 in db.edges
+    assert db.edges[0].relationship == "ROOT"
+    urls = db.get_verified_urls_for_leaf(0)
+    assert len(urls) == 1
+    assert urls[0]["url"] == "https://genesis.example.org"
+    assert urls[0]["is_verified"] is True

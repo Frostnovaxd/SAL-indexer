@@ -70,3 +70,12 @@ CREATE TABLE IF NOT EXISTS verified_urls (
 
 CREATE INDEX IF NOT EXISTS idx_verified_urls_leaf_index
     ON verified_urls (leaf_index);
+
+-- Append-only METADATA_UPDATE overlays (never mutates log_entries.raw_json)
+CREATE TABLE IF NOT EXISTS metadata_overlays (
+    target_leaf_index BIGINT PRIMARY KEY REFERENCES log_entries(leaf_index) ON DELETE CASCADE,
+    latest_update_leaf_index BIGINT NOT NULL REFERENCES log_entries(leaf_index) ON DELETE CASCADE,
+    updated_project JSONB NOT NULL DEFAULT '{}'::jsonb,
+    updated_identity_proofs JSONB,
+    applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

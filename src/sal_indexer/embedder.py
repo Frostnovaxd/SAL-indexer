@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 from typing import Any
+
+logger = logging.getLogger(__name__)
 
 EMBEDDING_DIM = 1024
 
@@ -122,8 +125,26 @@ class BGEM3Embedder:
         if self._model is None:
             from sentence_transformers import SentenceTransformer
 
-            self._model = SentenceTransformer(self.model_name, device=self.device)
+            try:
+                self._model = SentenceTransformer(
+                    self.model_name,
+                    device=self.device,
+                    local_files_only=True,
+                )
+                logger.info("Loaded %s from local Hugging Face cache.", self.model_name)
+            except Exception as exc:
+                logger.info(
+                    "Model %s not found in local cache (%s); downloading from Hugging Face.",
+                    self.model_name,
+                    type(exc).__name__,
+                )
+                self._model = SentenceTransformer(self.model_name, device=self.device)
         return self._model
+
+    def preload(self) -> None:
+        """Eagerly load the embedding model during startup (no-op in mock mode)."""
+        if not self.mock:
+            self._get_model()
 
     def embed_text(self, text: str) -> list[float]:
         """Embed a single text string into a normalized 1,024-dim float vector."""

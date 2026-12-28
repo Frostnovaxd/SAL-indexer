@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from contextlib import asynccontextmanager
 from typing import Any
@@ -14,6 +15,7 @@ from sal_indexer.config import Settings, get_settings
 from sal_indexer.db import Database
 from sal_indexer.embedder import BGEM3Embedder
 from sal_indexer.graph import LineageGraph, resolve_node_type
+from sal_indexer.metadata import merge_manifest_overlay, resolve_domain_profile
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +56,8 @@ def create_app(
         if owns_db:
             database.open()
             database.init_schema()
+        if not emb.mock:
+            await asyncio.to_thread(emb.preload)
         try:
             yield
         finally:
@@ -111,6 +115,15 @@ def create_app(
             parent_idx = row.get("parent_leaf_index")
             children_count = int(row.get("children_count", 0))
             raw_json = row.get("raw_json") or {}
+            effective = (
+                merge_manifest_overlay(
+                    raw_json,
+                    updated_project=row.get("updated_project"),
+                    updated_identity_proofs=row.get("updated_identity_proofs"),
+                )
+                if isinstance(raw_json, dict)
+                else {}
+            )
             results.append(
                 {
                     "leaf_index": leaf_idx,
@@ -119,9 +132,10 @@ def create_app(
                     "relationship": row.get("relationship"),
                     "parent_leaf_index": parent_idx,
                     "children_count": children_count,
-                    "domain_profile": row.get("domain_profile"),
-                    "project": raw_json.get("project") if isinstance(raw_json, dict) else None,
-                    "claims": raw_json.get("claims") if isinstance(raw_json, dict) else None,
+                    "domain_profile": resolve_domain_profile(raw_json, row.get("domain_profile")),
+                    "project": effective.get("project") if isinstance(effective, dict) else None,
+                    "claims": effective.get("claims") if isinstance(effective, dict) else None,
+                    "metadata_update_leaf_index": row.get("metadata_update_leaf_index"),
                     "verified_urls": _serialize_verified_urls(urls_by_leaf.get(leaf_idx, [])),
                 }
             )
@@ -156,11 +170,24 @@ def create_app(
                 "verdict_leaf_index": row.get("verdict_leaf_index"),
             }
 
+        raw_manifest = row["raw_json"]
+        effective_manifest = (
+            merge_manifest_overlay(
+                raw_manifest,
+                updated_project=row.get("updated_project"),
+                updated_identity_proofs=row.get("updated_identity_proofs"),
+            )
+            if isinstance(raw_manifest, dict)
+            else raw_manifest
+        )
+
         return {
             "leaf_index": int(row["leaf_index"]),
             "event_type": row["event_type"],
             "ingested_at": ingested_at.isoformat() if hasattr(ingested_at, "isoformat") else ingested_at,
-            "manifest": row["raw_json"],
+            "manifest": effective_manifest,
+            "domain_profile": resolve_domain_profile(raw_manifest, row.get("domain_profile")),
+            "metadata_update_leaf_index": row.get("metadata_update_leaf_index"),
             "verdict": verdict,
             "node_type": resolve_node_type(parent_idx, children_count),
             "parent_leaf_index": parent_idx,

@@ -55,11 +55,15 @@ Configure the judge via environment variables:
 |---|---|---|
 | `SAL_JUDGE_ENABLED` | Enable or disable AI judging on new submissions | `true` |
 | `SAL_JUDGE_MODE` | `dry-run` or `live` | `dry-run` |
-| `SAL_JUDGE_API_URL` | OpenAI-compatible `/v1/chat/completions` URL | `https://api.openai.com/v1/chat/completions` |
+| `SAL_JUDGE_API_URL` | OpenAI-compatible base URL or full `/chat/completions` URL | `https://api.openai.com/v1/chat/completions` |
 | `SAL_JUDGE_API_KEY` | Bearer API key for the LLM endpoint | *(empty)* |
-| `SAL_JUDGE_MODEL` | Model identifier | `gpt-4o-mini` |
+| `SAL_JUDGE_MODEL` | Model identifier (e.g., `gpt-4o-mini`, `gemini-3.5-flash-lite`, `gemini-helium`) | `gpt-4o-mini` |
+| `SAL_JUDGE_REASONING_EFFORT` | Optional reasoning effort (`minimal`, `low`, `medium`, `high`) | *(unset)* |
+| `SAL_JUDGE_MIN_SIMILARITY` | Minimum top BGE-M3 cosine similarity required before calling the LLM | `0.55` |
 | `SAL_JUDGE_PRIVATE_KEY_B64` | Base64-encoded 32-byte Ed25519 private key seed (`live` mode only) | *(empty)* |
 
+- **Google Gemini (OpenAI-Compatible Endpoint):** Point `SAL_JUDGE_API_URL` at `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions` (or the base URL `https://generativelanguage.googleapis.com/v1beta/openai` — `/chat/completions` is normalized automatically) and set `SAL_JUDGE_MODEL` to `gemini-3.5-flash-lite` or `gemini-helium`, with your Gemini API key in `SAL_JUDGE_API_KEY`.
+- **BGE-M3 Similarity Pre-Filter:** When no prior submissions exist or the highest `pgvector` cosine similarity is below `SAL_JUDGE_MIN_SIMILARITY` (default `0.55`), the worker skips the external LLM call and records a local `ROOT` verdict (`judge_model="bge-m3-prefilter"`).
 - **Dry-Run Mode (`SAL_JUDGE_MODE=dry-run`):** Evaluates new `SUBMISSION` entries and stores the resulting verdict directly in local `lineage_edges` without writing back to `SAL-log`. Ideal for local development, rubric tuning, and read-only mirrors.
 - **Live Mode (`SAL_JUDGE_MODE=live`):** Signs each produced `VERDICT` payload with the judge's Ed25519 private key (`SAL_JUDGE_PRIVATE_KEY_B64`) and `POST`s it to `{SAL_LOG_URL}/v1/entries`. Once accepted by `SAL-log`, the tailer ingests the canonical `VERDICT` leaf and updates `lineage_edges`.
 
@@ -73,7 +77,8 @@ Configure the judge via environment variables:
 - Enforces configurable memory limits (`SAL_INDEXER_MEM_LIMIT=4g`, `SAL_WORKER_MEM_LIMIT=4g` by default, sized for `BAAI/bge-m3` on CPU).
 - Enforces API request guardrails (`max_body_size=65536` bytes returning HTTP `413`, `q` max length `1000`, `limit` capped at `50`) and streaming response caps (`SAL_BACKLINK_MAX_RESPONSE_BYTES=524288`) on outbound backlink checks.
 - Persists PostgreSQL data in the `sal_indexer_pgdata` volume.
-- Mounts `sal_hf_cache:/root/.cache/huggingface` on both `indexer` and `worker` so `BAAI/bge-m3` weights are cached across redeploys.
+- Mounts `sal_hf_cache:/root/.cache/huggingface` on both `indexer` and `worker` so `BAAI/bge-m3` weights are cached across redeploys. Both services preload the model from local cache first (`local_files_only=True`) and fall back to downloading only if missing; once cached, you can optionally set `HF_HUB_OFFLINE=1` to disable all outbound Hugging Face network checks.
+- Supports append-only `METADATA_UPDATE` overlays (verified against the original `SUBMISSION` signer's Ed25519 public key) and automatically backfills any submissions missing `verified_urls` or `lineage_edges` on worker startup and periodically thereafter.
 - Automatically constructs `SAL_DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` unless `SAL_DATABASE_URL` is explicitly set.
 - Deploy with `docker compose -f docker-compose.yml up -d` (excluding `docker-compose.override.yml`) and route external traffic to the `indexer` service on port `8000`.
 
