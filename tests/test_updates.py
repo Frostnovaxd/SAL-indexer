@@ -432,7 +432,7 @@ async def test_metadata_update_signer_validation_overlay_and_api(tmp_path: Path)
         "project": {
             "name": "SAL",
             "version": "0.1.0",
-            "license": "AGPL-3.0-or-later",
+            "license": "Apache-2.0",
             "homepage_url": "https://old.example.org",
         },
         "signer": {

@@ -177,7 +177,7 @@ curl http://localhost:8082/v1/lineage/1
 ```
 
 ### `GET /v1/badge/{leaf_index}.svg`
-Returns a Shields-style `flat` SVG badge (`Root · Verified`, `Root · Unverified`, `Branch · #<parent>`, `Leaf · #<parent>`, `Pending`, or `Not Found` with HTTP `404`), with strict SVG security headers (`X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; ...`) and inline rendering.
+Returns a Shields-style `flat` SVG badge reflecting judge and indexing state (`Root · Indexed`, `Branch · #<parent>`, `Leaf · #<parent>`, `Pending`, or `Not Found` with HTTP `404`), with strict SVG security headers (`X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'; ...`) and inline rendering.
 
 ```bash
 curl -i http://localhost:8082/v1/badge/0.svg
@@ -196,4 +196,4 @@ pytest
 
 ## License
 
-Licensed under the **GNU Affero General Public License v3.0 or later** (`AGPL-3.0-or-later`). See [LICENSE](LICENSE).
+All public SAL repositories (`SAL-spec`, `SAL-log`, `SAL-indexer`, `SAL-cli`, `SAL-mcp`, `SAL-web`) are licensed under the **Apache License, Version 2.0** (`Apache-2.0`). See [LICENSE](LICENSE).

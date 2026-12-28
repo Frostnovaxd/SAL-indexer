@@ -372,16 +372,17 @@ def test_badge_svg_states_valid_xml_xss_escaping_and_headers() -> None:
     client = TestClient(app)
 
     expected_cases = [
-        (0, 200, "Root · Verified", "public, max-age=300"),
-        (3, 200, "Root · Unverified", "public, max-age=300"),
-        (1, 200, "Branch · #0", "public, max-age=300"),
-        (2, 200, "Leaf · #1", "public, max-age=300"),
-        (4, 200, "Pending", "public, max-age=60"),
-        (999, 404, "Not Found", "public, max-age=300"),
-        (10, 404, "Not Found", "public, max-age=300"),  # non-SUBMISSION leaf
+        # Judged ROOT renders "Root · Indexed" regardless of verified_urls (leaf 0 has verified URL, leaf 3 has none)
+        (0, 200, "Root · Indexed", "#2da44e", "public, max-age=300"),
+        (3, 200, "Root · Indexed", "#2da44e", "public, max-age=300"),
+        (1, 200, "Branch · #0", "#2da44e", "public, max-age=300"),
+        (2, 200, "Leaf · #1", "#2da44e", "public, max-age=300"),
+        (4, 200, "Pending", "#0969da", "public, max-age=60"),
+        (999, 404, "Not Found", "#6e7781", "public, max-age=300"),
+        (10, 404, "Not Found", "#6e7781", "public, max-age=300"),  # non-SUBMISSION leaf
     ]
 
-    for leaf_idx, expected_status, expected_text, expected_cc in expected_cases:
+    for leaf_idx, expected_status, expected_text, expected_color, expected_cc in expected_cases:
         resp = client.get(f"/v1/badge/{leaf_idx}.svg")
         assert resp.status_code == expected_status
         assert resp.headers["content-type"] == "image/svg+xml; charset=utf-8"
@@ -390,6 +391,7 @@ def test_badge_svg_states_valid_xml_xss_escaping_and_headers() -> None:
         assert resp.headers["cache-control"] == expected_cc
         assert "content-disposition" not in resp.headers
         assert expected_text in resp.text
+        assert expected_color in resp.text
         # Must parse as valid XML
         root = ET.fromstring(resp.text)
         assert root.tag.endswith("svg")

@@ -9,12 +9,9 @@ BADGE_FONT_FAMILY = "Verdana,Geneva,DejaVu Sans,sans-serif"
 LEFT_BG_COLOR = "#2b3137"
 
 STATUS_COLORS: dict[str, str] = {
-    "root_verified": "#2da44e",
-    "root_unverified": "#0969da",
-    "branch": "#8250df",
-    "leaf": "#57606a",
-    "pending": "#dfb317",
-    "not_found": "#9f9f9f",
+    "indexed": "#2da44e",
+    "pending": "#0969da",
+    "not_found": "#6e7781",
 }
 
 
@@ -88,10 +85,9 @@ def render_flat_badge_svg(
 
 def resolve_badge_spec(
     entry_row: dict[str, Any] | None,
-    verified_urls: list[dict[str, Any]],
     node_type: str | None = None,
 ) -> tuple[str, str, int, int]:
-    """Return (status_text, color_hex, http_status, cache_max_age_seconds) for an entry."""
+    """Return (status_text, color_hex, http_status, cache_max_age_seconds) from judge/indexing state."""
     if entry_row is None or entry_row.get("event_type") != "SUBMISSION":
         return "Not Found", STATUS_COLORS["not_found"], 404, 300
 
@@ -106,12 +102,11 @@ def resolve_badge_spec(
     )
 
     if resolved_type == "Root":
-        is_verified = any(bool(u.get("is_verified")) for u in verified_urls)
-        if is_verified:
-            return "Root \u00b7 Verified", STATUS_COLORS["root_verified"], 200, 300
-        return "Root \u00b7 Unverified", STATUS_COLORS["root_unverified"], 200, 300
+        return "Root \u00b7 Indexed", STATUS_COLORS["indexed"], 200, 300
 
     if resolved_type == "Branch":
-        return f"Branch \u00b7 #{parent}", STATUS_COLORS["branch"], 200, 300
+        label = f"Branch \u00b7 #{parent}" if parent is not None else "Branch \u00b7 Indexed"
+        return label, STATUS_COLORS["indexed"], 200, 300
 
-    return f"Leaf \u00b7 #{parent}", STATUS_COLORS["leaf"], 200, 300
+    label = f"Leaf \u00b7 #{parent}" if parent is not None else "Leaf \u00b7 Indexed"
+    return label, STATUS_COLORS["indexed"], 200, 300

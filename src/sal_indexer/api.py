@@ -382,12 +382,7 @@ def create_app(
     @app.get("/v1/badge/{leaf_index}.svg")
     def get_badge_svg(leaf_index: int) -> Response:
         row = database.get_entry_detail(leaf_index)
-        verified_urls = (
-            database.get_verified_urls_for_leaf(leaf_index)
-            if row is not None and row.get("event_type") == "SUBMISSION"
-            else []
-        )
-        status_text, color_hex, http_status, max_age = resolve_badge_spec(row, verified_urls)
+        status_text, color_hex, http_status, max_age = resolve_badge_spec(row)
         svg_body = render_flat_badge_svg(label="SAL", status=status_text, status_color=color_hex)
         return Response(
             content=svg_body,

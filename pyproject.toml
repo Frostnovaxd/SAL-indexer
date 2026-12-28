@@ -7,7 +7,7 @@ name = "sal-indexer"
 version = "0.1.0"
 description = "Semantic indexing, lineage graph, AI judge, and backlink verifier for SAL (Software Authenticity Ledger)"
 readme = "README.md"
-license = { text = "AGPL-3.0-or-later" }
+license = { text = "Apache-2.0" }
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.164.0,<1.0.0",
