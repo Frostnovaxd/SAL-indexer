@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     # Upstream SAL-log (tlog-tiles)
     log_url: str = Field(
-        default="http://localhost:8080",
+        default="https://sal.arflabs.dev",
         description="Base URL of the upstream SAL-log tlog-tiles server.",
     )
     poll_interval_seconds: float = Field(
@@ -118,7 +118,7 @@ class Settings(BaseSettings):
         description="HTTP timeout for fetching canonical URLs and well-known files.",
     )
     public_entry_base_url: str = Field(
-        default="https://sal.example.org/entry",
+        default="https://sal.arflabs.dev/entry",
         description="Public base URL prefix expected in backlinks and /.well-known/sal.txt.",
     )
 

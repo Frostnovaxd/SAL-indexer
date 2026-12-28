@@ -37,10 +37,10 @@ With `docker-compose.override.yml` applied automatically on local machines:
 
 ### Pointing at Any Live `SAL-log` Instance
 
-Set `SAL_LOG_URL` in `.env` (or your container environment) to the base URL of any live `SAL-log` instance that serves `/checkpoint` and `/tile/entries/...`:
+Set `SAL_LOG_URL` in `.env` (or your container environment) to the base URL of any live `SAL-log` instance that serves `/checkpoint` and `/tile/entries/...`. The canonical public log is `https://sal.arflabs.dev`:
 
 ```bash
-SAL_LOG_URL=https://log.sal.example.org
+SAL_LOG_URL=https://sal.arflabs.dev
 ```
 
 The worker tracks its progress in the `sync_state` table (`last_indexed_leaf`, `last_checkpoint_size`) and resumes cleanly across restarts.
@@ -65,13 +65,14 @@ Configure the judge via environment variables:
 
 ---
 
-## Deploying with Coolify
+## Production Deployment
 
-`docker-compose.yml` is Coolify-ready out of the box:
+`docker-compose.yml` is designed to run behind any reverse proxy or container orchestrator (Traefik, Caddy, Nginx, Docker Swarm, PaaS platforms, etc.):
 - Uses `expose: ["8000"]` on `indexer` with no hardcoded host `ports:`.
-- Persists PostgreSQL data in `sal_indexer_pgdata`.
+- Persists PostgreSQL data in the `sal_indexer_pgdata` volume.
 - Mounts `sal_hf_cache:/root/.cache/huggingface` on both `indexer` and `worker` so `BAAI/bge-m3` weights are cached across redeploys.
-- Point Coolify directly at `docker-compose.yml` (excluding `docker-compose.override.yml`) and map your domain to the `indexer` service on port `8000`.
+- Automatically constructs `SAL_DATABASE_URL` from `POSTGRES_USER`, `POSTGRES_PASSWORD`, and `POSTGRES_DB` unless `SAL_DATABASE_URL` is explicitly set.
+- Deploy with `docker compose -f docker-compose.yml up -d` (excluding `docker-compose.override.yml`) and route external traffic to the `indexer` service on port `8000`.
 
 ---
 

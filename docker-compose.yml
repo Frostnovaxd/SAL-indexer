@@ -24,8 +24,8 @@ services:
       db:
         condition: service_healthy
     environment:
-      SAL_DATABASE_URL: ${SAL_DATABASE_URL:-postgresql://sal:sal@db:5432/sal_indexer}
-      SAL_LOG_URL: ${SAL_LOG_URL:-http://host.docker.internal:8080}
+      SAL_DATABASE_URL: ${SAL_DATABASE_URL:-postgresql://${POSTGRES_USER:-sal}:${POSTGRES_PASSWORD:-sal}@db:5432/${POSTGRES_DB:-sal_indexer}}
+      SAL_LOG_URL: ${SAL_LOG_URL:-https://sal.arflabs.dev}
       SAL_EMBEDDING_MODEL: ${SAL_EMBEDDING_MODEL:-BAAI/bge-m3}
       SAL_EMBEDDING_DEVICE: ${SAL_EMBEDDING_DEVICE:-cpu}
       SAL_EMBEDDING_MOCK: ${SAL_EMBEDDING_MOCK:-false}
@@ -47,8 +47,8 @@ services:
       indexer:
         condition: service_started
     environment:
-      SAL_DATABASE_URL: ${SAL_DATABASE_URL:-postgresql://sal:sal@db:5432/sal_indexer}
-      SAL_LOG_URL: ${SAL_LOG_URL:-http://host.docker.internal:8080}
+      SAL_DATABASE_URL: ${SAL_DATABASE_URL:-postgresql://${POSTGRES_USER:-sal}:${POSTGRES_PASSWORD:-sal}@db:5432/${POSTGRES_DB:-sal_indexer}}
+      SAL_LOG_URL: ${SAL_LOG_URL:-https://sal.arflabs.dev}
       SAL_POLL_INTERVAL_SECONDS: ${SAL_POLL_INTERVAL_SECONDS:-10}
       SAL_EMBEDDING_MODEL: ${SAL_EMBEDDING_MODEL:-BAAI/bge-m3}
       SAL_EMBEDDING_DEVICE: ${SAL_EMBEDDING_DEVICE:-cpu}
@@ -65,7 +65,7 @@ services:
       SAL_JUDGE_ID: ${SAL_JUDGE_ID:-sal-judge-default}
       SAL_BACKLINK_ENABLED: ${SAL_BACKLINK_ENABLED:-true}
       SAL_BACKLINK_TIMEOUT_SECONDS: ${SAL_BACKLINK_TIMEOUT_SECONDS:-10}
-      SAL_PUBLIC_ENTRY_BASE_URL: ${SAL_PUBLIC_ENTRY_BASE_URL:-https://sal.example.org/entry}
+      SAL_PUBLIC_ENTRY_BASE_URL: ${SAL_PUBLIC_ENTRY_BASE_URL:-https://sal.arflabs.dev/entry}
       SAL_LOG_LEVEL: ${SAL_LOG_LEVEL:-INFO}
     volumes:
       - sal_hf_cache:/root/.cache/huggingface

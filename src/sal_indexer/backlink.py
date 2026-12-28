@@ -65,7 +65,7 @@ class BacklinkVerifier:
 
     def __init__(
         self,
-        public_entry_base_url: str = "https://sal.example.org/entry",
+        public_entry_base_url: str = "https://sal.arflabs.dev/entry",
         timeout: float = 10.0,
         client: httpx.AsyncClient | None = None,
     ) -> None:

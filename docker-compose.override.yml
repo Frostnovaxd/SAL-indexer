@@ -1,4 +1,4 @@
-# Local development overrides (do not use in Coolify/production)
+# Local development overrides (not needed in production behind a reverse proxy)
 services:
   db:
     ports:
