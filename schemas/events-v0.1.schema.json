@@ -1,0 +1,360 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/Frostnovaxd/SAL-spec/main/schemas/events-v0.1.schema.json",
+  "title": "SAL Transparency Log Events (v0.1)",
+  "description": "Discriminated union JSON Schema for all append-only event payloads logged in SAL-log: SUBMISSION, VERDICT, DISPUTE, and DISPUTE_RESOLUTION.",
+  "oneOf": [
+    {
+      "$ref": "manifest-v0.1.schema.json"
+    },
+    {
+      "$ref": "#/$defs/verdict_event"
+    },
+    {
+      "$ref": "#/$defs/dispute_event"
+    },
+    {
+      "$ref": "#/$defs/dispute_resolution_event"
+    }
+  ],
+  "$defs": {
+    "ed25519_signer": {
+      "type": "object",
+      "description": "Cryptographic signature metadata for an event emitter (judge, challenger, or resolver).",
+      "additionalProperties": false,
+      "required": [
+        "key_algorithm",
+        "public_key",
+        "signature"
+      ],
+      "properties": {
+        "key_algorithm": {
+          "type": "string",
+          "const": "ed25519"
+        },
+        "public_key": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "signature": {
+          "type": "string",
+          "minLength": 16,
+          "maxLength": 256
+        }
+      }
+    },
+    "classification_enum": {
+      "type": "string",
+      "enum": [
+        "ROOT",
+        "EVOLUTION",
+        "PORT_OR_REBUILD"
+      ],
+      "description": "Lineage edge classification defined in docs/rubric-v0.1.md."
+    },
+    "verdict_event": {
+      "title": "SAL VERDICT Event (v0.1)",
+      "description": "Asynchronous semantic prior-art evaluation appended by SAL-indexer after comparing a SUBMISSION against strictly prior log entries.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spec_version",
+        "event_type",
+        "submission_leaf_index",
+        "classification",
+        "parent_leaf_index",
+        "confidence",
+        "rubric_version",
+        "embedding_model",
+        "judge_model",
+        "matched_candidates",
+        "rationale",
+        "signer"
+      ],
+      "properties": {
+        "spec_version": {
+          "type": "string",
+          "const": "0.1"
+        },
+        "event_type": {
+          "type": "string",
+          "const": "VERDICT"
+        },
+        "submission_leaf_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Merkle log leaf index of the SUBMISSION event being evaluated."
+        },
+        "classification": {
+          "$ref": "#/$defs/classification_enum"
+        },
+        "parent_leaf_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Leaf index of the parent SUBMISSION when classification is EVOLUTION or PORT_OR_REBUILD; MUST be null when classification is ROOT."
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "description": "Judge confidence score in [0.0, 1.0]."
+        },
+        "rubric_version": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "description": "Version identifier of the judging rubric applied (e.g., 'rubric-v0.1')."
+        },
+        "embedding_model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "Embedding model used for candidate retrieval (e.g., 'BAAI/bge-m3')."
+        },
+        "judge_model": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "description": "LLM judge model identifier and version."
+        },
+        "matched_candidates": {
+          "type": "array",
+          "maxItems": 20,
+          "description": "Top prior-art candidates retrieved from the semantic index (strictly leaf_index < submission_leaf_index).",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "leaf_index",
+              "similarity_score"
+            ],
+            "properties": {
+              "leaf_index": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "similarity_score": {
+                "type": "number",
+                "minimum": 0.0,
+                "maximum": 1.0
+              }
+            }
+          }
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 2000,
+          "description": "Neutral, claim-grounded explanation justifying the classification and parent selection."
+        },
+        "signer": {
+          "$ref": "#/$defs/ed25519_signer"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "classification": {
+                "const": "ROOT"
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "parent_leaf_index": {
+                "type": "null"
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "parent_leaf_index": {
+                "type": "integer",
+                "minimum": 0
+              }
+            }
+          }
+        }
+      ]
+    },
+    "dispute_event": {
+      "title": "SAL DISPUTE Event (v0.1)",
+      "description": "Append-only challenge to a SUBMISSION or VERDICT (e.g., missed prior art or misclassified lineage edge).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spec_version",
+        "event_type",
+        "target_submission_leaf_index",
+        "reason",
+        "summary",
+        "evidence",
+        "signer"
+      ],
+      "properties": {
+        "spec_version": {
+          "type": "string",
+          "const": "0.1"
+        },
+        "event_type": {
+          "type": "string",
+          "const": "DISPUTE"
+        },
+        "target_submission_leaf_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Leaf index of the disputed SUBMISSION."
+        },
+        "target_verdict_leaf_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Optional leaf index of the specific VERDICT being challenged."
+        },
+        "reason": {
+          "type": "string",
+          "enum": [
+            "PRIOR_ART_MISSED",
+            "MISCLASSIFIED_EDGE",
+            "FRAUDULENT_ARTIFACT",
+            "DUPLICATE_SUBMISSION"
+          ],
+          "description": "Categorized basis for the dispute."
+        },
+        "proposed_parent_leaf_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "Proposed corrected parent leaf index (or null if arguing for ROOT)."
+        },
+        "proposed_classification": {
+          "$ref": "#/$defs/classification_enum"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 2000,
+          "description": "Factual explanation of the dispute."
+        },
+        "evidence": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "type",
+              "reference"
+            ],
+            "properties": {
+              "type": {
+                "type": "string",
+                "enum": [
+                  "prior_sal_leaf",
+                  "web_archive_url",
+                  "signed_git_tag",
+                  "private_repo_audit_request",
+                  "external_timestamp_proof"
+                ]
+              },
+              "reference": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "description": "Verifiable locator, leaf index string, URL, or proof digest."
+              },
+              "notes": {
+                "type": "string",
+                "maxLength": 500
+              }
+            }
+          }
+        },
+        "signer": {
+          "$ref": "#/$defs/ed25519_signer"
+        }
+      }
+    },
+    "dispute_resolution_event": {
+      "title": "SAL DISPUTE_RESOLUTION Event (v0.1)",
+      "description": "Append-only adjudication of a DISPUTE. When outcome is UPHELD with a reparent_to_leaf_index, SAL-indexer dynamically re-parents the disputed node and its subtree without mutating historical leaves.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "spec_version",
+        "event_type",
+        "dispute_leaf_index",
+        "target_submission_leaf_index",
+        "outcome",
+        "reparent_to_leaf_index",
+        "updated_classification",
+        "adjudication_notes",
+        "signer"
+      ],
+      "properties": {
+        "spec_version": {
+          "type": "string",
+          "const": "0.1"
+        },
+        "event_type": {
+          "type": "string",
+          "const": "DISPUTE_RESOLUTION"
+        },
+        "dispute_leaf_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Leaf index of the DISPUTE event being resolved."
+        },
+        "target_submission_leaf_index": {
+          "type": "integer",
+          "minimum": 0,
+          "description": "Leaf index of the affected SUBMISSION."
+        },
+        "outcome": {
+          "type": "string",
+          "enum": [
+            "UPHELD",
+            "REJECTED",
+            "SUPERSEDED"
+          ],
+          "description": "Final disposition of the dispute."
+        },
+        "reparent_to_leaf_index": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "description": "New parent leaf index applied to the target node (and preserving its subtree) when UPHELD; null if unchanged or promoted to ROOT."
+        },
+        "updated_classification": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/classification_enum"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Updated edge classification when UPHELD; null if unchanged."
+        },
+        "adjudication_notes": {
+          "type": "string",
+          "minLength": 20,
+          "maxLength": 2000,
+          "description": "Public rationale explaining the resolution decision and verified evidence."
+        },
+        "signer": {
+          "$ref": "#/$defs/ed25519_signer"
+        }
+      }
+    }
+  }
+}
