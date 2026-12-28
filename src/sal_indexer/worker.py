@@ -153,6 +153,20 @@ class IndexerWorker:
             current_leaf_index=leaf_index,
             limit=self.settings.judge_top_k,
         )
+        candidate_count = len(prior_art)
+        top_candidate_leaf_index = prior_art[0]["leaf_index"] if prior_art else None
+        top_similarity = float(prior_art[0].get("similarity", 0.0)) if prior_art else 0.0
+        will_skip = candidate_count == 0 or top_similarity < self.settings.judge_min_similarity
+        logger.info(
+            "Judge pre-filter leaf=%d candidate_count=%d top_candidate_leaf_index=%s "
+            "top_similarity=%.4f threshold=%.2f decision=%s",
+            leaf_index,
+            candidate_count,
+            top_candidate_leaf_index,
+            top_similarity,
+            self.settings.judge_min_similarity,
+            "skip_llm_root" if will_skip else "invoke_llm",
+        )
         verdict = await self.judge.evaluate(
             candidate_leaf_index=leaf_index,
             candidate_manifest=manifest,
@@ -382,6 +396,7 @@ def build_worker(settings: Settings | None = None) -> tuple[Database, IndexerWor
         api_url=cfg.judge_api_url,
         api_key=cfg.judge_api_key,
         model=cfg.judge_model,
+        fallback_models=cfg.judge_fallback_models,
         rubric_path=cfg.judge_rubric_path,
         rubric_version=cfg.judge_rubric_version,
         embedding_model=cfg.embedding_model,

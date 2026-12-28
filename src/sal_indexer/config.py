@@ -83,7 +83,11 @@ class Settings(BaseSettings):
     )
     judge_model: str = Field(
         default="gpt-4o-mini",
-        description="Model name passed to the judge LLM endpoint.",
+        description="Primary model name passed to the judge LLM endpoint.",
+    )
+    judge_fallback_models: str = Field(
+        default="",
+        description="Comma-separated fallback judge model names tried in order on timeout/429/503 (SAL_JUDGE_FALLBACK_MODELS).",
     )
     judge_reasoning_effort: str = Field(
         default="",
@@ -96,10 +100,10 @@ class Settings(BaseSettings):
         description="Minimum top BGE-M3 cosine similarity required before invoking the external LLM judge.",
     )
     judge_max_retries: int = Field(
-        default=3,
+        default=1,
         ge=0,
         le=10,
-        description="Maximum retries with exponential backoff on HTTP 429 or 5xx responses from the judge LLM.",
+        description="Maximum retries per model with jittered exponential backoff (default 1 = 2 attempts per model).",
     )
     judge_top_k: int = Field(
         default=5,
@@ -124,9 +128,9 @@ class Settings(BaseSettings):
         description="Identifier embedded in signed VERDICT payloads.",
     )
     judge_timeout_seconds: float = Field(
-        default=120.0,
+        default=45.0,
         ge=5.0,
-        description="HTTP timeout in seconds for judge LLM requests (SAL_JUDGE_TIMEOUT_SECONDS).",
+        description="Per-attempt HTTP read timeout in seconds for judge LLM requests (SAL_JUDGE_TIMEOUT_SECONDS).",
     )
 
     # Backlink Verifier

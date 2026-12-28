@@ -6,7 +6,9 @@ import asyncio
 import base64
 import json
 import logging
+import random
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Literal
@@ -82,6 +84,28 @@ def sign_verdict_payload(payload: dict[str, Any], private_key_b64: str) -> dict[
     return signed
 
 
+def parse_fallback_models(raw: str | Sequence[str] | None) -> list[str]:
+    """Parse a comma-separated string or sequence of fallback model identifiers."""
+    if not raw:
+        return []
+    if isinstance(raw, str):
+        items = raw.split(",")
+    else:
+        items = list(raw)
+    return [str(m).strip() for m in items if str(m).strip()]
+
+
+def _default_jitter() -> float:
+    return random.uniform(0.5, 1.5)
+
+
+def _is_reasoning_effort_error(status_code: int, body: str) -> bool:
+    if status_code != 400:
+        return False
+    lowered = body.lower()
+    return "reasoning_effort" in lowered or "thinking_level" in lowered
+
+
 class AIJudge:
     """Evaluates new SUBMISSION entries against top-K prior art using rubric-v0.1."""
 
@@ -97,16 +121,27 @@ class AIJudge:
         judge_id: str = "sal-judge-default",
         private_key_b64: str = "",
         log_url: str = "",
-        timeout: float = 60.0,
+        timeout: float = 45.0,
+        fallback_models: str | Sequence[str] = "",
         reasoning_effort: str = "",
         min_similarity: float = 0.55,
-        max_retries: int = 3,
+        max_retries: int = 1,
         retry_base_delay: float = 1.0,
+        jitter_fn: Callable[[], float] = _default_jitter,
+        sleep_fn: Callable[[float], Any] = asyncio.sleep,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.api_url = normalize_chat_completions_url(api_url)
         self.api_key = api_key
-        self.model = model
+        self.model = model.strip()
+        self.fallback_models = parse_fallback_models(fallback_models)
+        seen: set[str] = set()
+        chain: list[str] = []
+        for m in [self.model, *self.fallback_models]:
+            if m and m not in seen:
+                seen.add(m)
+                chain.append(m)
+        self.model_chain = chain
         self.rubric_path = rubric_path
         self.rubric_version = rubric_version
         self.embedding_model = embedding_model
@@ -119,6 +154,8 @@ class AIJudge:
         self.min_similarity = float(min_similarity)
         self.max_retries = max(0, int(max_retries))
         self.retry_base_delay = max(0.0, float(retry_base_delay))
+        self._jitter_fn = jitter_fn
+        self._sleep_fn = sleep_fn
         self._external_client = client
         self._rubric_text: str | None = None
 
@@ -162,6 +199,7 @@ class AIJudge:
         candidate_leaf_index: int,
         allowed_parent_ids: set[int],
         matched_candidates: tuple[dict[str, Any], ...] = (),
+        model_used: str | None = None,
     ) -> JudgeVerdict:
         cleaned = _strip_json_fences(raw_content)
         data = json.loads(cleaned)
@@ -197,7 +235,7 @@ class AIJudge:
             rationale=rationale,
             rubric_version=self.rubric_version,
             judge_id=self.judge_id,
-            model=self.model,
+            model=model_used or self.model,
             embedding_model=self.embedding_model,
             matched_candidates=matched_candidates,
         )
@@ -256,8 +294,7 @@ class AIJudge:
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
-        request_body: dict[str, Any] = {
-            "model": self.model,
+        base_request_body: dict[str, Any] = {
             "temperature": 0.0,
             "response_format": {"type": "json_object"},
             "messages": [
@@ -266,12 +303,12 @@ class AIJudge:
             ],
         }
         if self.reasoning_effort:
-            request_body["reasoning_effort"] = self.reasoning_effort
+            base_request_body["reasoning_effort"] = self.reasoning_effort
 
-        payload = await self._post_chat_completions(
+        payload, winning_model = await self._post_chat_completions(
             candidate_leaf_index=candidate_leaf_index,
             headers=headers,
-            request_body=request_body,
+            base_request_body=base_request_body,
         )
 
         content = payload["choices"][0]["message"]["content"]
@@ -281,83 +318,138 @@ class AIJudge:
             candidate_leaf_index,
             allowed_ids,
             matched_candidates=matched,
+            model_used=winning_model,
         )
 
     async def _post_chat_completions(
         self,
         candidate_leaf_index: int,
         headers: dict[str, str],
-        request_body: dict[str, Any],
-    ) -> dict[str, Any]:
-        """POST to the OpenAI-compatible endpoint with retry/backoff on timeouts, 429, and 5xx."""
+        base_request_body: dict[str, Any],
+    ) -> tuple[dict[str, Any], str]:
+        """POST across model_chain with jittered backoff, 400 reasoning_effort strip, and failover."""
         req_timeout = httpx.Timeout(
             connect=min(15.0, self.timeout),
             read=self.timeout,
             write=min(30.0, self.timeout),
             pool=min(15.0, self.timeout),
         )
+        last_exc: Exception | None = None
+
         async with self._client_context() as client:
-            for attempt in range(self.max_retries + 1):
-                try:
-                    resp = await client.post(
-                        self.api_url,
-                        headers=headers,
-                        json=request_body,
-                        timeout=req_timeout,
-                    )
-                except httpx.TimeoutException as exc:
-                    if attempt < self.max_retries:
-                        delay = self.retry_base_delay * (2**attempt)
-                        logger.warning(
-                            "Judge LLM timed out after %.1fs for leaf %d (attempt %d/%d); retrying in %.2fs.",
+            for model_idx, model_name in enumerate(self.model_chain):
+                has_fallback = model_idx < (len(self.model_chain) - 1)
+                request_body = dict(base_request_body)
+                request_body["model"] = model_name
+                stripped_reasoning_effort = False
+                attempt = 0
+
+                while attempt <= self.max_retries:
+                    try:
+                        resp = await client.post(
+                            self.api_url,
+                            headers=headers,
+                            json=request_body,
+                            timeout=req_timeout,
+                        )
+                    except httpx.TimeoutException as exc:
+                        last_exc = exc
+                        if attempt < self.max_retries:
+                            delay = (self.retry_base_delay * (2**attempt)) * self._jitter_fn()
+                            logger.warning(
+                                "Judge LLM model=%s timed out after %.1fs for leaf %d (attempt %d/%d); retrying in %.2fs.",
+                                model_name,
+                                self.timeout,
+                                candidate_leaf_index,
+                                attempt + 1,
+                                self.max_retries + 1,
+                                delay,
+                            )
+                            if delay > 0:
+                                await self._sleep_fn(delay)
+                            attempt += 1
+                            continue
+                        if has_fallback:
+                            logger.warning(
+                                "Judge LLM model=%s timed out after %.1fs for leaf %d; failing over to %s.",
+                                model_name,
+                                self.timeout,
+                                candidate_leaf_index,
+                                self.model_chain[model_idx + 1],
+                            )
+                            break
+                        logger.error(
+                            "Judge LLM model=%s timed out after %.1fs for leaf %d (all models exhausted): %s",
+                            model_name,
                             self.timeout,
+                            candidate_leaf_index,
+                            exc,
+                        )
+                        raise
+
+                    if 200 <= resp.status_code < 300:
+                        return resp.json(), model_name
+
+                    body_preview = (resp.text or "")[:500]
+
+                    # Strip reasoning_effort once if this specific model rejects it with HTTP 400
+                    if (
+                        _is_reasoning_effort_error(resp.status_code, body_preview)
+                        and "reasoning_effort" in request_body
+                        and not stripped_reasoning_effort
+                    ):
+                        logger.warning(
+                            "Judge LLM model=%s rejected reasoning_effort for leaf %d (HTTP 400); retrying once without reasoning_effort.",
+                            model_name,
+                            candidate_leaf_index,
+                        )
+                        request_body.pop("reasoning_effort", None)
+                        stripped_reasoning_effort = True
+                        continue
+
+                    retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
+                    if retryable and attempt < self.max_retries:
+                        delay = (self.retry_base_delay * (2**attempt)) * self._jitter_fn()
+                        retry_after = resp.headers.get("Retry-After")
+                        if retry_after and retry_after.isdigit():
+                            delay = max(delay, min(float(retry_after), 60.0))
+                        logger.warning(
+                            "Judge LLM model=%s HTTP %d for leaf %d (attempt %d/%d); retrying in %.2fs. Body: %s",
+                            model_name,
+                            resp.status_code,
                             candidate_leaf_index,
                             attempt + 1,
                             self.max_retries + 1,
                             delay,
+                            body_preview,
                         )
                         if delay > 0:
-                            await asyncio.sleep(delay)
+                            await self._sleep_fn(delay)
+                        attempt += 1
                         continue
+
+                    if (retryable or resp.status_code == 404) and has_fallback:
+                        logger.warning(
+                            "Judge LLM model=%s failed with HTTP %d for leaf %d; failing over to %s. Body: %s",
+                            model_name,
+                            resp.status_code,
+                            candidate_leaf_index,
+                            self.model_chain[model_idx + 1],
+                            body_preview,
+                        )
+                        break
+
                     logger.error(
-                        "Judge LLM timed out after %.1fs for leaf %d (retries exhausted): %s",
-                        self.timeout,
-                        candidate_leaf_index,
-                        exc,
-                    )
-                    raise
-
-                if 200 <= resp.status_code < 300:
-                    return resp.json()
-
-                body_preview = (resp.text or "")[:500]
-                retryable = resp.status_code == 429 or 500 <= resp.status_code < 600
-                if retryable and attempt < self.max_retries:
-                    delay = self.retry_base_delay * (2**attempt)
-                    retry_after = resp.headers.get("Retry-After")
-                    if retry_after and retry_after.isdigit():
-                        delay = max(delay, min(float(retry_after), 60.0))
-                    logger.warning(
-                        "Judge LLM HTTP %d for leaf %d (attempt %d/%d); retrying in %.2fs. Body: %s",
+                        "Judge LLM model=%s HTTP %d for leaf %d (non-retryable or all models exhausted). Body: %s",
+                        model_name,
                         resp.status_code,
                         candidate_leaf_index,
-                        attempt + 1,
-                        self.max_retries + 1,
-                        delay,
                         body_preview,
                     )
-                    if delay > 0:
-                        await asyncio.sleep(delay)
-                    continue
+                    resp.raise_for_status()
 
-                logger.error(
-                    "Judge LLM HTTP %d for leaf %d (non-retryable or retries exhausted). Body: %s",
-                    resp.status_code,
-                    candidate_leaf_index,
-                    body_preview,
-                )
-                resp.raise_for_status()
-
+        if last_exc is not None:
+            raise last_exc
         raise RuntimeError(f"Judge LLM request failed unexpectedly for leaf {candidate_leaf_index}")
 
     def build_verdict_event(self, verdict: JudgeVerdict) -> dict[str, Any]:

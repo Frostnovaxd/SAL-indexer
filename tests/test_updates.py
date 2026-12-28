@@ -594,3 +594,152 @@ async def test_worker_startup_backfill_self_heals_missing_verdicts_and_backlinks
     assert len(urls) == 1
     assert urls[0]["url"] == "https://genesis.example.org"
     assert urls[0]["is_verified"] is True
+
+
+@pytest.mark.asyncio
+async def test_judge_503_failover_jitter_and_winning_model(tmp_path: Path) -> None:
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON only.", encoding="utf-8")
+    url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+    sleep_delays: list[float] = []
+    jitter_values = iter([0.75, 1.25])
+
+    async def _fake_sleep(delay: float) -> None:
+        sleep_delays.append(delay)
+
+    def _fake_jitter() -> float:
+        return next(jitter_values, 1.0)
+
+    requested_models: list[str] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        requested_models.append(body["model"])
+        if body["model"] == "gemini-3.5-flash-lite":
+            return httpx.Response(503, text="Model overloaded")
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "classification": "EVOLUTION",
+                                    "parent_leaf_index": 0,
+                                    "confidence": 0.86,
+                                    "rationale": "Fallback model succeeded after primary 503.",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    with respx.mock() as router:
+        router.post(url).mock(side_effect=_handler)
+        async with httpx.AsyncClient() as client:
+            judge = AIJudge(
+                api_url=url,
+                api_key="k",
+                model="gemini-3.5-flash-lite",
+                fallback_models="gemini-3.1-flash-lite,gemini-3.8-flash",
+                rubric_path=rubric,
+                max_retries=1,  # 2 attempts per model
+                retry_base_delay=2.0,
+                jitter_fn=_fake_jitter,
+                sleep_fn=_fake_sleep,
+                client=client,
+            )
+            verdict = await judge.evaluate(
+                candidate_leaf_index=5,
+                candidate_manifest={"claims": {"problem_statement": "Evolutionary ledger"}},
+                prior_art=[{"leaf_index": 0, "similarity": 0.88, "indexed_text": "Base ledger"}],
+            )
+
+    # Primary tried twice (attempt 0 + 1 retry), then failed over to second model
+    assert requested_models == [
+        "gemini-3.5-flash-lite",
+        "gemini-3.5-flash-lite",
+        "gemini-3.1-flash-lite",
+    ]
+    # Jittered backoff delay: base=2.0 * 2^0 * 0.75 = 1.5s
+    assert sleep_delays == [1.5]
+    # Winning fallback model is recorded on verdict and event payload
+    assert verdict.model == "gemini-3.1-flash-lite"
+    assert judge.build_verdict_event(verdict)["judge_model"] == "gemini-3.1-flash-lite"
+
+
+@pytest.mark.asyncio
+async def test_judge_400_strips_reasoning_effort_before_failover(tmp_path: Path) -> None:
+    rubric = tmp_path / "rubric.md"
+    rubric.write_text("Return JSON only.", encoding="utf-8")
+    url = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+
+    seen_bodies: list[dict[str, Any]] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        if "reasoning_effort" in body:
+            return httpx.Response(
+                400,
+                text='{"error":{"message":"Unsupported parameter: reasoning_effort / thinking_level"}}',
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "message": {
+                            "content": json.dumps(
+                                {
+                                    "classification": "ROOT",
+                                    "parent_leaf_index": None,
+                                    "confidence": 0.92,
+                                    "rationale": "Distinct claims after stripping reasoning_effort.",
+                                }
+                            )
+                        }
+                    }
+                ]
+            },
+        )
+
+    with respx.mock() as router:
+        router.post(url).mock(side_effect=_handler)
+        async with httpx.AsyncClient() as client:
+            judge = AIJudge(
+                api_url=url,
+                api_key="k",
+                model="gemini-3.1-flash-lite",
+                fallback_models="gemini-3.8-flash",
+                reasoning_effort="minimal",
+                rubric_path=rubric,
+                max_retries=1,
+                retry_base_delay=0.0,
+                client=client,
+            )
+            verdict = await judge.evaluate(
+                candidate_leaf_index=4,
+                candidate_manifest={"claims": {"problem_statement": "Unique tool"}},
+                prior_art=[{"leaf_index": 0, "similarity": 0.72, "indexed_text": "Other tool"}],
+            )
+
+    # Retried once on the SAME model without reasoning_effort, without needing failover
+    assert len(seen_bodies) == 2
+    assert seen_bodies[0]["model"] == "gemini-3.1-flash-lite"
+    assert seen_bodies[0]["reasoning_effort"] == "minimal"
+    assert seen_bodies[1]["model"] == "gemini-3.1-flash-lite"
+    assert "reasoning_effort" not in seen_bodies[1]
+    assert verdict.model == "gemini-3.1-flash-lite"
+    assert verdict.relationship == "ROOT"
+
+
+def test_default_judge_timeout_and_retry_budget() -> None:
+    s = Settings()
+    assert s.judge_timeout_seconds == 45.0
+    assert s.judge_max_retries == 1
+    assert s.judge_fallback_models == ""
