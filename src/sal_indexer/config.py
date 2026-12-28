@@ -10,7 +10,13 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 def _default_project_root() -> Path:
-    return Path(__file__).resolve().parents[2]
+    cwd = Path.cwd()
+    if (cwd / "sql" / "schema.sql").is_file():
+        return cwd
+    source_root = Path(__file__).resolve().parents[2]
+    if (source_root / "sql" / "schema.sql").is_file():
+        return source_root
+    return cwd
 
 
 class Settings(BaseSettings):

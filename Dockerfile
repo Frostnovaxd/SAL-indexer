@@ -10,16 +10,20 @@ WORKDIR /build
 RUN python -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 
-# Install CPU-only PyTorch wheel first to keep image lean on CPU hosts.
+# Install CPU-only PyTorch wheel first (cached unless base image changes).
 # Override PYTORCH_INDEX_URL at build time for CUDA builds.
 ARG PYTORCH_INDEX_URL=https://download.pytorch.org/whl/cpu
-RUN pip install --upgrade pip && \
-    pip install --index-url "${PYTORCH_INDEX_URL}" torch
+RUN pip install --index-url "${PYTORCH_INDEX_URL}" torch
 
-COPY pyproject.toml README.md ./
+# Install build backend + third-party dependencies from pyproject.toml in their own cached layer
+# so edits to src/ or README.md never trigger re-downloading Python packages.
+COPY pyproject.toml ./
+RUN python -c "import tomllib, subprocess; deps = tomllib.load(open('pyproject.toml', 'rb'))['project']['dependencies']; subprocess.check_call(['pip', 'install', 'hatchling', *deps])"
+
+# Copy application source and install the package itself without re-fetching dependencies.
+COPY README.md ./
 COPY src ./src
-
-RUN pip install .
+RUN pip install --no-deps --no-build-isolation .
 
 
 FROM python:3.12-slim AS runtime
